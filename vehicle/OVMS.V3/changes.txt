@@ -1,6 +1,151 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Nissan Leaf, model year set to 2013 or later (not ZE1):
+    - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
+      set when shifting to D or R and the trip counters were not reset.
+    - v.e.alarm follows the theft alarm flag of the BCM (0x358 byte 4 bit 2).
+    - The CAN2 filter also admits 0x358, 0x35d, 0x50a, 0x50d, 0x510, 0x625 and 0x765.
+  New metrics:
+    xnl.v.c.lock.switch                -- position of the charge connector lock switch (lock, auto, unlock)
+    xnl.cc.reardefrost                 -- bool: rear defogger relay request of the BCM (0x35d byte 0 bits 2-1)
+  New events:
+    vehicle.alarm.armed, vehicle.alarm.unarmed -- follow the armed flag of the BCM (0x358 byte 1 bit 3)
+- VW e-Golf: plug, charge and climate status from the battery control unit (BAP PlugState /
+    ChargeState / ClimateState, LSG 0x25), as metrics and alerts. v.e.hvac follows the car's remote
+    climate state while the car is not switched on (the clima ECU's 0x5EA bit otherwise),
+    v.e.heating / v.e.cooling follow the climate mode, and xvg.v.env.heated_front_window now shows
+    the windscreen heater running as reported by the car (it showed the heating request, KCAN 0x594).
+    Alerts when remote climate or seat / window heating stops or does not start for a reason
+    (xvg.climate, held 15 s, not when the driver switches the car on or opens it), and when charging
+    is aborted or the charge port lock reports an error (xvg.charge).
+  New metrics:
+    xvg.v.env.climate.state          -- remote climate state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.env.climate.heaterstate    -- remote seat / window heating state, same values
+    xvg.v.env.climate.mode           -- climate mode (climating, heating, cooling, defrost, ventilation)
+    xvg.v.env.climate.heaters        -- seat / window heaters running
+    xvg.v.env.climate.raw            -- climate status bytes (diagnosis)
+    xvg.v.env.heated_rear_window     -- bool: rear window heating running in a remote session
+    xvg.v.c.bcu.mode                 -- charge mode (off, AC, DC, conditioning, ...)
+    xvg.v.c.bcu.state                -- charge state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.c.bcu.remaining            -- remaining charge time in minutes (-1 = none)
+    xvg.v.c.bcu.startreason          -- what started the charge (timer 1-4, immediately, ...)
+    xvg.v.c.bcu.raw                  -- charge status bytes (diagnosis)
+    xvg.v.c.plug.state               -- plugged / unplugged
+    xvg.v.c.plug.supply              -- power supply state (inactive, active, charging station connected)
+    xvg.v.c.plug.lock                -- charge port lock (locked / unlocked)
+    xvg.v.c.plug.lockerror           -- charge port lock error (no error, auto-lock error, unlock error)
+- Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
+    an MP ping after the configured period without inbound traffic and reconnects if no response is
+    received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains
+    in effect.
+    [server.v2] liveness.enabled (bool, default false)
+    [server.v2] updatetime.probe (int, default: 60, minimum: 10 seconds)
+- Network Manager / WiFi / Cellular / Power Management:
+    - Added centralized V2/V3 server connection check in `OvmsNetManager` (`[network] wifi.conncheck.v2v3`,
+      configurable in both WiFi and Cellular web UIs, enabled by default when V2 or V3 server is active).
+      When the active network interface has IP connectivity but fails the V2/V3 online check for 120s,
+      `OvmsNetManager` triggers an automatic reconnect (WiFi scan/reconnect or cellular `NetLoss` PDP/PPP
+      reset on first failure; 300s WiFi client disconnect fallback or cellular modem restart on subsequent
+      failures) and reports the online/check status in `network status`, `wifi status`, and `cellular status`.
+    - Added option to prioritize cellular modem over WiFi while the vehicle is switched on
+      (`[network] modem.prefer.on`).
+    - Improved `[network] wifi.bad.reconnect` handling: skip access points with RSSI at or below the
+      configured `wifi.sq.bad` threshold during WiFi scans and ensure immediate disconnect/reconnect
+      even if signal quality never reached the `wifi.sq.good` threshold after association.
+    - Power Management: use V2/V3-aware WiFi online state for `modemoff_wifi_delay`, `wifioff_if_disconnected`,
+      and `modem_wifi_fallback` (with a 5-minute fallback delay on server link loss and immediate event-based
+      fallback on `network.wifi.sta.bad` / `network.wifi.down`), and defer restoring `notcharging_timer`
+      from `parktime` by 10 minutes after boot.
+  New configs:
+    [network] wifi.conncheck.v2v3 (bool, default auto) -- require active V2/V3 server connection for online state
+    [network] modem.prefer.on (bool, default false)    -- prefer cellular modem over WiFi when vehicle is on
+- Time / Cellular: added automatic timezone detection via cellular network (NITZ) and GPS lookup,
+    and optional system time synchronization from cellular network (NITZ).
+    When enabled (`[modem] enable.autotz`), cellular NITZ updates the timezone dynamically in memory
+    from network signaling without flash wear. When `[modem] enable.gsmtime` is enabled, NITZ
+    additionally updates system time as a stratum 3 provider if neither NTP nor GPS time is available.
+    A new CLI command `time autoset` and a web UI button under Vehicle configuration allow one-click
+    timezone detection via the Open-Meteo HTTP API based on the vehicle's GPS coordinates, with an
+    automatic fallback to the active NITZ timezone if GPS or network is unavailable.
+  New command:
+    time autoset                                      -- lookup and set timezone from GPS coordinates via HTTP API (with NITZ fallback)
+  New config:
+    [modem] enable.autotz (bool, default false)       -- automatically set timezone dynamically from cellular network (NITZ)
+    [modem] enable.gsmtime (bool, default false)      -- set system time from cellular network (NITZ)
+- smart EQ: added scheduled park-time 12V trickle charging, dedicated 12V trickle charge start
+    voltage threshold, and HV contactor alert CAN write lock
+  New configs:
+    [xsq] 12v.trickle.charging        -- Voltage threshold to start 12V trickle charging (11.50–12.50 V, default: 12.00 V)
+    [xsq] 12v.trickle.park.days       -- Trickle after park days (0 = disabled, 1–60 days, default: 0)
+    [xsq] 12v.trickle.park.time       -- Scheduled time (local time ``HH:MM``, default: ``12:00``)
+    [xsq] 12v.trickle.park.duration   -- Park trickle duration (5 / 10 / 15 / 20 / 25 / 30 min, default: 10 min)
+    [xsq] canwrite.alert              -- Lock CAN write options when an unexpected HV contactor cycle jump (>100) is detected (bool, default: no)
+  New commands:
+    xsq settrickle [args]             -- Show/configure park-time 12V trickle charging (<days>/<HH:MM>[/<duration>] | 0)
+- Maxus eDeliver 3: added support for MJ2022+ (CATL LFP) vans
+  New metrics:
+    xmg.v.bat.lfp                                     -- bool: yes = MJ2022+ CATL LFP battery detected
+- Server V3 (MQTT): added topic API for asynchronous JavaScript execution/evaluation.
+    Topic scheme:
+      <prefix>/client/<clientid>/jscommand/<cmdid>    -- payload: JavaScript code/scriptlet
+      <prefix>/client/<clientid>/jsresponse/<cmdid>   -- payload: text output of execution
+    The V3 perl client `ovms_v3shell.pl` now supports calling JavaScript methods via this API
+    by entering a '$' at the prompt followed by the JavaScript command to execute, example:
+      OVMS# $JSON.print(meminfo())
+    Note: no automatic serialization of native JavaScript types returned.
+- Server V2 (MP): added MP API command 8 for asynchronous JavaScript execution/evaluation.
+    Message scheme:
+      Request:  `C8,<cmdid>,<command>`
+      Response: `c8,<retcode>,<cmdid>,<output>`
+    Perl client example: `cmd.pl 8 '1,JSON.print(meminfo())'`
+    Details: https://docs.openvehicles.com/en/latest/protocol_v2/commands.html
+    Note: no automatic serialization of native JavaScript types returned.
+- OTA / Cellular / Server V2 & V3: improve OTA flash reliability over cellular connections by
+    pre-erasing the target partition via HTTP HEAD before starting the download, writing in
+    512-byte flash slices with HTTP Range resume support, lowering the cellular UART RX FIFO
+    full threshold, and introducing OTA flash lifecycle events to pause background traffic
+    (cellular status polling, GPS NMEA stream, Server V2 & V3 metric/notification transmissions)
+    while an OTA flash operation is in progress. Added command and web UI button to
+    cooperatively abort an active OTA flash operation and invalidate the incomplete target
+    partition header.
+  New command:
+    ota flash abort                                   -- abort active OTA flash operation
+  New events:
+    ota.flash.starting                                -- signaled before OTA flash begins
+    ota.flash.done                                    -- signaled after OTA flash succeeded
+    ota.flash.abort                                   -- signaled when OTA flash was aborted/failed
+- WiFi: add support for open WiFi networks (using '-' or 'OPEN' as password placeholder) and
+    per-SSID client MAC address spoofing in the web UI and configuration, reverting to the
+    default hardware MAC address for all other networks.
+  New config:
+    [wifi.ssid] <ssid>.ovms.mac                       -- custom client MAC address (spoofed) for <ssid>
+- Power Management: add option to power off cellular modem after configurable minutes of active
+    WiFi connection while not charging the 12V battery, an optional fallback to power the
+    modem back on if the WiFi connection is lost, and a live power status / estimated OVMS
+    current consumption overview in the web UI and CLI.
+  New feature: periodic power saving (duty-cycling / deep sleep) after configurable days of
+    inactivity (tracked independently of 12V trickle charging), reset upon vehicle.on event.
+  New commands:
+    pmgmt status                                      -- show power status and estimated consumption
+    pmgmt config                                      -- show power management configuration
+    pmgmt poweroff <modem|wifi|both>                  -- power off modem, wifi or both as if delay reached
+    pmgmt poweron <modem|wifi|both>                   -- power on modem, wifi or both and reset delay timers
+    pmgmt powersaving set <modem|wifi|both|deepsleep [days]> -- set periodic power saving target
+    pmgmt powersaving ctrl <on|off>                   -- enable or disable periodic power saving mode
+    pmgmt powersaving on [modem|wifi|both|deepsleep [days]] -- activate periodic power saving immediately
+    pmgmt powersaving off                             -- deactivate periodic power saving immediately
+    pmgmt powersaving status                          -- show periodic power saving status
+  New configs:
+    [power] modemoff_wifi_delay (int, default 0)      -- delay in minutes before modem is turned off when WiFi connected (0 = disabled)
+    [power] modem_wifi_fallback (bool, default false) -- turn on modem when WiFi disconnects
+    [power] wifioff_if_disconnected (bool, default false) -- turn off WiFi after wifioff_delay only when no active WiFi connection exists
+    [power] powersaving.enabled (bool, default false) -- enable periodic power saving
+    [power] powersaving.days (int, default 4)         -- inactivity days threshold
+    [power] powersaving.deepsleep_days (int, default 9) -- limit deepsleep to x days before switching to both (0 = unlimited)
+    [power] powersaving.target (string, default both) -- target action (modem, wifi, both, deepsleep)
+    [power] powersaving.interval (int, default 6)     -- duty-cycle interval in hours
+    [power] powersaving.duration (int, default 15)    -- duty-cycle duration in minutes
 - Server V2: disable legacy V2/MP App/client workaround of changing commas in command responses
     and text notifications into semicolons, add configuration option to enable if still needed.
   New config:
@@ -66,6 +211,15 @@ Open Vehicle Monitor System v3 - Change log
   New notifications (+ implied events):
     - [alert] server.v2.auth.failure         -- Incorrect server V2 login credentials
     - [alert] server.v3.auth.failure         -- Incorrect server V3 login credentials
+- VW e-Golf: add door, window and light status from the comfort bus: lock state per door, window
+    positions and side lights. Left / right follow the steering side reported by the car, as in
+    the OEM telematics unit (verified on a left-hand-drive car only); on right-hand-drive cars this
+    also swaps the door-open metrics v.d.fl / v.d.fr and v.d.rl / v.d.rr.
+  New metrics:
+    xvg.v.d.lock.fl / .fr / .rl / .rr      -- bool: door locked
+    xvg.v.d.window.fl / .fr / .rl / .rr    -- window position in % open (0 = closed, -1 = not seen yet)
+    xvg.v.e.sidelights                     -- bool: light switch in the side-light position
+    xvg.v.rhd                              -- bool: right-hand-drive car (steering module, KCAN 0x32A)
 - VW e-Golf: set v.e.charging12v (12V battery charging) while the HV system is active (KCAN
     0x187 HV_Bordnetz_aktiv), HV charging is in progress or remote climate is running. The DC-DC
     converter is the only 12V charge source; Power Management relies on this metric.

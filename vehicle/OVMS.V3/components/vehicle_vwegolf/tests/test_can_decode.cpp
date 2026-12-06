@@ -66,6 +66,178 @@ void test_soc_0x131() {
     delete v;
 }
 
+// v.e.locked from 0x583 d[7] (0x80 locked / 0x40 unlocked). Frames are real KCAN captures
+// (2026-11-12 / 2026-11-20); d[2] is the lock-state value that the old decode read bit 1 of.
+// v.e.locked also needs every door locked: the front doors report theirs in 0x3D0 / 0x3D1 (fed
+// first, locked), the rear doors in 0x583 d[6] (0x57 = both locked).
+void test_lock_0x583() {
+    printf("\ntest_lock_0x583\n");
+    auto* v = make_vehicle();
+
+    auto f = make_frame(0x3D0, {0x02, 0x00, 0x00, 0xc1, 0x80, 0x00, 0x10, 0x00});  // driver's door locked
+    v->IncomingFrameCan3(&f);
+    f = make_frame(0x3D1, {0x02, 0x00, 0x01, 0xc1, 0x80, 0x00, 0x00, 0x30});       // passenger's door locked
+    v->IncomingFrameCan3(&f);
+
+    f = make_frame(0x583, {0x00, 0x00, 0x0A, 0x00, 0x00, 0x08, 0x57, 0x80});  // fob lock
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == true, "fob lock (d[2]=0x0A) -> locked");
+
+    f = make_frame(0x583, {0x00, 0x00, 0x40, 0x00, 0x00, 0x08, 0x53, 0x40});  // fob unlock, single press
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == false, "partly unlocked (d[2]=0x40) -> unlocked");
+
+    // Regression: locked from inside (central-lock button) has d[2] bit 1 clear.
+    f = make_frame(0x583, {0x00, 0x00, 0x05, 0x00, 0x00, 0x08, 0x57, 0x80});
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == true, "locked from inside (d[2]=0x05) -> locked");
+
+    f = make_frame(0x583, {0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x43, 0x40});  // all unlocked
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == false, "all unlocked (d[2]=0x80) -> unlocked");
+
+    // Locked from inside with a valid key and ignition on (alarm disarmed, d[1]=0x10).
+    f = make_frame(0x583, {0x00, 0x10, 0x05, 0x00, 0x00, 0x08, 0x57, 0x80});
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == true, "locked, ignition on (d[1]=0x10) -> locked");
+
+    // A d[7] value never seen on-car leaves the locking mode unchanged.
+    f = make_frame(0x583, {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x57, 0x00});
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_env_locked->AsBool() == true, "unknown d[7]=0x00 -> unchanged");
+
+    // Door bits are unaffected: driver door open while all unlocked.
+    f = make_frame(0x583, {0x00, 0x00, 0x80, 0x01, 0x00, 0x08, 0x43, 0x40});
+    v->IncomingFrameCan3(&f);
+    CHECK(StandardMetrics.ms_v_door_fl->AsBool() == true &&
+          StandardMetrics.ms_v_env_locked->AsBool() == false, "FL open + unlocked");
+
+    delete v;
+}
+
+// Car locked from inside, then one door unlocked by pulling its inside handle: only that door's lock
+// bit clears, 0x583 d[7] stays 0x80 (locked) and d[2] goes 0x05 -> 0x04. Real KCAN frames, LHD car,
+// 2026-11-22 (capture unlock-modes).
+void test_lock_inside_handle() {
+    printf("\ntest_lock_inside_handle\n");
+    auto* v = make_vehicle();
+    auto feed = [&](uint32_t id, std::initializer_list<uint8_t> bytes) {
+        auto f = make_frame(id, bytes);
+        v->IncomingFrameCan3(&f);
+    };
+    auto locked = [] { return StandardMetrics.ms_v_env_locked->AsBool(); };
+    auto lock = [](const char* name) { return g_metrics.numbers[name] != 0; };
+
+    // Module just started: the locking mode arrives before the front doors' own frames.
+    feed(0x583, {0x00, 0x00, 0x05, 0x00, 0x00, 0x88, 0x57, 0x80});
+    CHECK(!locked(), "locked mode, front doors not seen yet -> not locked");
+    feed(0x3D1, {0x02, 0x00, 0x01, 0xc1, 0x80, 0x00, 0x00, 0x30});
+    feed(0x3D0, {0x02, 0x00, 0x00, 0xc1, 0x80, 0x00, 0x10, 0x00});
+    CHECK(locked() && lock("xvg.v.d.lock.fl") && lock("xvg.v.d.lock.fr") && lock("xvg.v.d.lock.rl") &&
+          lock("xvg.v.d.lock.rr"), "locked from inside, all four doors locked -> locked");
+
+    // Rear left (driver side) inside handle: unlocked, then opened.
+    feed(0x583, {0x00, 0x00, 0x04, 0x00, 0x00, 0x88, 0x53, 0x80});
+    CHECK(!lock("xvg.v.d.lock.rl") && lock("xvg.v.d.lock.rr") && !locked(),
+          "rear left inside handle: rl unlocked, mode still locked -> not locked");
+    feed(0x583, {0x00, 0x00, 0x04, 0x04, 0x00, 0x88, 0x53, 0x80});
+    CHECK(StandardMetrics.ms_v_door_rl->AsBool() && !locked(), "rear left open -> not locked");
+    feed(0x583, {0x00, 0x00, 0x05, 0x00, 0x00, 0x88, 0x57, 0x80});
+    CHECK(locked(), "locked again with the button -> locked");
+
+    // Rear right (passenger side) inside handle.
+    feed(0x583, {0x00, 0x00, 0x04, 0x00, 0x00, 0x88, 0x47, 0x80});
+    CHECK(!lock("xvg.v.d.lock.rr") && lock("xvg.v.d.lock.rl") && !locked(),
+          "rear right inside handle: rr unlocked -> not locked");
+    feed(0x583, {0x00, 0x00, 0x05, 0x00, 0x00, 0x88, 0x57, 0x80});
+    CHECK(locked(), "locked again -> locked");
+
+    // Passenger's inside handle: the door unit reports it before 0x583 changes.
+    feed(0x3D1, {0x01, 0x00, 0x02, 0xc1, 0x80, 0x00, 0x00, 0x30});
+    CHECK(!lock("xvg.v.d.lock.fr") && lock("xvg.v.d.lock.fl") && !locked(),
+          "passenger inside handle: fr unlocked -> not locked");
+    feed(0x583, {0x00, 0x00, 0x04, 0x02, 0x00, 0x88, 0x57, 0x80});
+    CHECK(StandardMetrics.ms_v_door_fr->AsBool() && !locked(), "passenger door open, rear doors locked -> not locked");
+
+    delete v;
+}
+
+// Body signals: windows, per-door locks, bonnet, side lights, steering side. Frames are real KCAN
+// captures (2026-11-12 / 2026-11-20, LHD car) except the RHD 0x32A value, which comes from the OEM OCU
+// firmware and has not been seen on a car.
+static double num(const char* name) { return g_metrics.numbers[name]; }
+
+void test_body_signals() {
+    printf("\ntest_body_signals\n");
+    auto* v = make_vehicle();
+    auto feed = [&](uint32_t id, std::initializer_list<uint8_t> bytes) {
+        auto f = make_frame(id, bytes);
+        v->IncomingFrameCan3(&f);
+    };
+
+    // Windows (LHD until 0x32A says otherwise): closed, moving, half, fully open, invalid.
+    CHECK(num("xvg.v.d.window.fl") == -1, "window not seen yet -> -1");
+    feed(0x3D0, {0x02, 0x00, 0x00, 0x00, 0x8c, 0x00, 0x03, 0x00});  // driver: closed, locked
+    CHECK(num("xvg.v.d.window.fl") == 0 && num("xvg.v.d.lock.fl") == 1, "driver closed + locked -> fl 0 %, fl locked");
+    feed(0x3D0, {0x02, 0x00, 0x80, 0x06, 0x82, 0x00, 0x03, 0x00});  // moving down, raw 6
+    CHECK(num("xvg.v.d.window.fl") == 3, "driver moving down, raw 6 -> 3 %");
+    feed(0x3D0, {0x02, 0x00, 0x00, 0x73, 0x80, 0x00, 0x03, 0x00});  // raw 115 ("about half")
+    CHECK(num("xvg.v.d.window.fl") == 58, "driver raw 115 -> 58 %");
+    feed(0x3D0, {0x02, 0x00, 0x00, 0xc1, 0x80, 0x00, 0x03, 0x00});  // raw 193, fully down
+    CHECK(num("xvg.v.d.window.fl") == 97, "driver raw 193 -> 97 %");
+    feed(0x3CF, {0x00, 0x00, 0x00, 0xc8, 0x88, 0x10, 0x80, 0x00});  // rear passenger side, raw 200, end stop
+    CHECK(num("xvg.v.d.window.rr") == 100, "rear passenger side raw 200 -> rr 100 %");
+    feed(0x3CE, {0x00, 0x00, 0x00, 0x02, 0x84, 0x10, 0x80, 0x00});  // rear driver side closed, reads 2
+    CHECK(num("xvg.v.d.window.rl") == 0, "rear driver side at closed stop (raw 2) -> rl 0 %");
+    feed(0x3CF, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01});  // first frame after a wake: invalid
+    CHECK(num("xvg.v.d.window.rr") == 100, "invalid position (d[4] bit 7 clear) -> rr unchanged");
+    feed(0x3D1, {0x00, 0x00, 0x01, 0x00, 0x8c, 0x00, 0x00, 0x30});  // passenger: closed, unlocked
+    CHECK(num("xvg.v.d.window.fr") == 0 && num("xvg.v.d.lock.fr") == 0, "passenger closed + unlocked");
+
+    // Rear door locks from 0x583 d[6] (the rear window frames carry no lock state).
+    feed(0x583, {0x00, 0x00, 0x0a, 0x00, 0x00, 0x08, 0x57, 0x80});  // locked with the fob
+    CHECK(num("xvg.v.d.lock.rl") == 1 && num("xvg.v.d.lock.rr") == 1, "fob lock -> rl / rr locked");
+    feed(0x583, {0x00, 0x00, 0x40, 0x00, 0x00, 0x08, 0x53, 0x40});  // single-press unlock
+    CHECK(num("xvg.v.d.lock.rl") == 0 && num("xvg.v.d.lock.rr") == 1, "single-press unlock -> rl unlocked, rr locked");
+    feed(0x583, {0x00, 0x00, 0x80, 0x04, 0x00, 0x08, 0x43, 0x40});  // all unlocked, rear left open
+    CHECK(num("xvg.v.d.lock.rr") == 0 && num("ms_v_door_rl") == 1 && num("ms_v_door_fl") == 0,
+          "all unlocked, rear driver side door open -> rr unlocked, v.d.rl open");
+
+    // Bonnet: d[3] bit 7 is the switch; d[4] bit 0 follows 10 s later and stayed set after closing with
+    // the ignition off (body-check, 2026-11-20).
+    feed(0x65A, {0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x3c, 0x00});  // release pulled: popped open
+    CHECK(num("ms_v_door_hood") == 1, "bonnet released -> v.d.hood open at once");
+    feed(0x65A, {0x00, 0x00, 0x00, 0x88, 0x01, 0x00, 0x3c, 0x00});  // 10 s later: d[4] bit 0 too
+    CHECK(num("ms_v_door_hood") == 1, "d[4] bit 0 set as well -> still open");
+    feed(0x65A, {0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x3c, 0x00});  // closed, d[4] bit 0 still set
+    CHECK(num("ms_v_door_hood") == 0, "bonnet closed, d[4] bit 0 still set -> v.d.hood closed");
+    feed(0x65A, {0x00, 0x00, 0x00, 0x08, 0x00, 0x80, 0x3d, 0x00});
+    CHECK(num("ms_v_door_hood") == 0, "both bits clear -> closed");
+
+    // Side lights.
+    feed(0x3D5, {0x00, 0x00, 0x40, 0x02, 0x04, 0x00, 0x00, 0x00});
+    CHECK(num("xvg.v.e.sidelights") == 1, "light switch on side lights -> sidelights on");
+    feed(0x3D5, {0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0x00, 0x00});
+    CHECK(num("xvg.v.e.sidelights") == 0, "light switch off -> sidelights off");
+
+    // Steering side: LHD as read on the test car, then RHD swaps every left / right pair.
+    feed(0x32A, {0x1c, 0x01, 0x00, 0x40, 0x80, 0x02, 0x00, 0x00});  // d[5] bits 1-2 = 01
+    CHECK(num("xvg.v.rhd") == 0, "0x32A d[5]=0x02 -> LHD");
+    feed(0x32A, {0x1c, 0x01, 0x00, 0x40, 0x80, 0x04, 0x00, 0x00});  // d[5] bits 1-2 = 10
+    CHECK(num("xvg.v.rhd") == 1, "0x32A d[5]=0x04 -> RHD");
+    feed(0x3D0, {0x02, 0x00, 0x00, 0x73, 0x80, 0x00, 0x03, 0x00});  // driver's door: right on RHD
+    CHECK(num("xvg.v.d.window.fr") == 58 && num("xvg.v.d.lock.fr") == 1, "RHD: driver's window / lock -> fr");
+    feed(0x3CE, {0x00, 0x00, 0x00, 0xc8, 0x88, 0x10, 0x80, 0x00});  // rear driver side: right on RHD
+    CHECK(num("xvg.v.d.window.rr") == 100, "RHD: rear driver side window -> rr");
+    feed(0x583, {0x00, 0x00, 0x40, 0x01, 0x00, 0x08, 0x53, 0x40});  // driver's door open, rear driver side unlocked
+    CHECK(num("ms_v_door_fr") == 1 && num("ms_v_door_fl") == 0, "RHD: driver's door open -> v.d.fr");
+    CHECK(num("xvg.v.d.lock.rr") == 0 && num("xvg.v.d.lock.rl") == 1, "RHD: rear driver side unlocked -> rr");
+    feed(0x32A, {0x1c, 0x01, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00});  // d[5] bits 1-2 = 00: not a side
+    CHECK(num("xvg.v.rhd") == 1, "0x32A side value 0 -> last side kept");
+
+    delete v;
+}
+
 void test_speed_0xFD() {
     printf("\ntest_speed_0xFD\n");
     auto* v = make_vehicle();
@@ -134,6 +306,51 @@ void test_charging12v() {
     CHECK(StandardMetrics.ms_v_env_charging12v->AsBool(), "HV active again -> true");
     for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS + 1; i++) tick();                // KCAN goes silent
     CHECK(!StandardMetrics.ms_v_env_charging12v->AsBool(), "KCAN idle -> charging12v false");
+
+    delete v;
+}
+
+// Outside temperature (v.e.temp), as the OEM telematics unit uses it: unfiltered 0x5E1 byte 0 while terminal 15
+// is off, the cluster's filtered 0x6B7 byte 7 while it is on. 0x6B7 byte 6 bit 7 = invalid; raw 0xFD-0xFF rejected.
+// Frames recorded on the car (0x5E1 / 0x6B7 at 14.0 and 16.5 °C; 0x3C0 byte 2 = 0x03 with the ignition on).
+void test_outside_temperature() {
+    printf("\ntest_outside_temperature\n");
+    auto* v = make_vehicle();
+    auto rx = [v](uint32_t id, std::initializer_list<uint8_t> b) {
+        auto f = make_frame(id, b);
+        v->IncomingFrameCan3(&f);
+    };
+    auto temp = []() { return StandardMetrics.ms_v_env_temp->AsFloat(); };
+
+    // Terminal 15 off (as after a remote wake): the unfiltered sensor value counts, 0x6B7 does not.
+    rx(0x5E1, {0x80, 0x2a, 0x00, 0x60, 0xfe, 0x00, 0x00, 0x00});
+    CHECK(near(temp(), 14.0f), "KL15 off: 0x5E1 raw 0x80 -> 14.0 C");
+    rx(0x6B7, {0x5c, 0x35, 0xf1, 0x07, 0x00, 0x7e, 0x00, 0x84});
+    CHECK(near(temp(), 14.0f), "KL15 off: filtered 0x6B7 (16.0 C) ignored");
+    rx(0x5E1, {0xfe, 0x2a, 0x00, 0x60, 0xfe, 0x00, 0x00, 0x00});
+    CHECK(near(temp(), 14.0f), "KL15 off: 0x5E1 raw 0xFE (invalid) ignored");
+    rx(0x5E1, {0xff, 0x2a, 0x00, 0x60, 0xfe, 0x00, 0x00, 0x00});
+    CHECK(near(temp(), 14.0f), "KL15 off: 0x5E1 raw 0xFF (error) ignored");
+
+    // Terminal 15 on: the filtered cluster value counts, 0x5E1 does not.
+    rx(0x3C0, {0x00, 0x00, 0x03, 0x00});
+    rx(0x6B7, {0x5c, 0x35, 0xe1, 0x07, 0x00, 0x7e, 0x80, 0x85});
+    CHECK(near(temp(), 14.0f), "KL15 on: 0x6B7 with byte 6 bit 7 (invalid, first frame after wake) ignored");
+    rx(0x6B7, {0x5c, 0x35, 0xf1, 0x07, 0x00, 0x7e, 0x00, 0x85});
+    CHECK(near(temp(), 16.5f), "KL15 on: valid 0x6B7 raw 0x85 -> 16.5 C");
+    rx(0x5E1, {0x80, 0x2a, 0x00, 0x60, 0xfe, 0x00, 0x00, 0x00});
+    CHECK(near(temp(), 16.5f), "KL15 on: unfiltered 0x5E1 (14.0 C) ignored");
+    rx(0x6B7, {0x5c, 0x35, 0xf1, 0x07, 0x00, 0x7e, 0x00, 0xfd});
+    CHECK(near(temp(), 16.5f), "KL15 on: 0x6B7 raw 0xFD (unsupported) ignored");
+
+    // Back to terminal 15 off: the sensor value takes over again.
+    rx(0x3C0, {0x00, 0x00, 0x00, 0x00});
+    rx(0x5E1, {0x80, 0x2a, 0x00, 0x60, 0xfe, 0x00, 0x00, 0x00});
+    CHECK(near(temp(), 14.0f), "KL15 off again: 0x5E1 -> 14.0 C");
+
+    // The odometer in 0x6B7 is still decoded whatever the temperature source.
+    rx(0x6B7, {0x5c, 0x35, 0xf1, 0x07, 0x00, 0x7e, 0x00, 0x85});
+    CHECK(StandardMetrics.ms_v_pos_odometer->AsFloat() > 0.0f, "0x6B7 odometer still decoded with KL15 off");
 
     delete v;
 }
@@ -383,26 +600,61 @@ void test_charge_state_no_spurious_stop() {
 }
 
 // ---------------------------------------------------------------------------
+// 0x594 d[7] window heating REQUEST bits — front bit 7, rear bit 5 — do not drive any metric
+// ---------------------------------------------------------------------------
+void test_window_heat_0x594() {
+    printf("\ntest_window_heat_0x594\n");
+    auto* v = make_vehicle();
+    const char* fw = "xvg.v.env.heated_front_window";
+    // Idle 0x594 with d[7] = setpoint 0x0D (22.0 C) | front 0x80 | rear 0x20. The bits are only the
+    // BCU's request (it drops the windscreen request when the car declines), so they no longer drive
+    // the heater metric — that comes from ClimateState 0x12 (see test_bat_ctrl).
+    auto frame = [](uint8_t d7) {
+        return make_frame(0x594, {0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, d7});
+    };
+    auto off = frame(0x0D), front = frame(0x8D), both = frame(0xAD), rear = frame(0x2D);
+    v->IncomingFrameCan3(&off);
+    v->IncomingFrameCan3(&front);
+    v->IncomingFrameCan3(&front);
+    CHECK(g_metrics.numbers[fw] == 0, "d[7] 0x8D: front request bit does NOT set heated_front_window");
+    v->IncomingFrameCan3(&both);
+    CHECK(near(StandardMetrics.ms_v_env_cabinsetpoint->AsFloat(), 22.0f),
+          "cabin setpoint (d[7] bits 0-4) unaffected by the heater bits");
+    v->IncomingFrameCan3(&rear);
+    CHECK(g_metrics.numbers[fw] == 0, "d[7] 0x2D: heated_front_window still off");
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 extern void test_crtd_replay();
 extern void test_bat_ctrl_all();
+extern void test_bap_all();
+extern void test_wake_all();
 
 int main() {
     printf("=== vehicle_vwegolf CAN decode tests ===\n");
 
     test_soc_0x131();
+    test_lock_0x583();
+    test_lock_inside_handle();
+    test_body_signals();
     test_speed_0xFD();
     test_gear_0x187_park();
     test_charging12v();
+    test_outside_temperature();
     test_vin_0x6B4();
     test_gps_0x486();
     test_sentinel_filters();
     test_charge_current_0x191();
     test_charge_state_no_spurious_stop();
+    test_window_heat_0x594();
     test_crtd_replay();
     test_bat_ctrl_all();
+    test_bap_all();
+    test_wake_all();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

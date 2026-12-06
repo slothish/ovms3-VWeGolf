@@ -44,8 +44,19 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     // gear-selector frame 0x187 in IncomingFrameCan3. -1 until first seen in D/B.
     m_recup_level = MyMetrics.InitInt("xvg.v.recup", SM_STALE_MIN, -1);
 
-    // Front windscreen heating active during remote pre-conditioning (0x594 byte 7 bit 7).
-    m_env_heated_front_window = MyMetrics.InitBool("xvg.v.env.heated_front_window", SM_STALE_MIN, false);
+    // Body signals from the comfort bus (decoded in IncomingFrameCan3). Windows and per-door locks
+    // can't change while the car sleeps, so they go stale slowly: a window left open while parked
+    // stays visible. Metric names must be literals (OvmsMetric keeps the pointer).
+    m_window[0]    = MyMetrics.InitInt("xvg.v.d.window.fl", SM_STALE_HIGH, -1, Percentage);
+    m_window[1]    = MyMetrics.InitInt("xvg.v.d.window.fr", SM_STALE_HIGH, -1, Percentage);
+    m_window[2]    = MyMetrics.InitInt("xvg.v.d.window.rl", SM_STALE_HIGH, -1, Percentage);
+    m_window[3]    = MyMetrics.InitInt("xvg.v.d.window.rr", SM_STALE_HIGH, -1, Percentage);
+    m_door_lock[0] = MyMetrics.InitBool("xvg.v.d.lock.fl", SM_STALE_HIGH, false);
+    m_door_lock[1] = MyMetrics.InitBool("xvg.v.d.lock.fr", SM_STALE_HIGH, false);
+    m_door_lock[2] = MyMetrics.InitBool("xvg.v.d.lock.rl", SM_STALE_HIGH, false);
+    m_door_lock[3] = MyMetrics.InitBool("xvg.v.d.lock.rr", SM_STALE_HIGH, false);
+    m_sidelights     = MyMetrics.InitBool("xvg.v.e.sidelights", SM_STALE_MID, false);
+    m_rhd_metric     = MyMetrics.InitBool("xvg.v.rhd", SM_STALE_NONE, false);
 
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
@@ -57,10 +68,13 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     // The climate controller drives the BCU over the KCAN (comfort) bus.
     m_batctrl.SetBus(m_can3);
+    // BCU status metrics (xvg.v.env.climate.*, xvg.v.env.heated_front_window, xvg.v.c.bcu.*,
+    // xvg.v.c.plug.*), fed passively from the BCU's PlugState / ChargeState / ClimateState broadcasts.
+    m_batctrl.InitStatusMetrics();
 
     OvmsCommand* cmd_vweg = MyCommandApp.RegisterCommand("xvg", "VW e-Golf controls");
     cmd_vweg->RegisterCommand("offline", "Stop sending OCU keepalive (diagnostic)", [this](...) {
-        m_ocu_active = false;
+        EndWakeSession("xvg offline", false);
         m_batctrl.Abort();  // also release any in-flight climate NM-wake bridge
         ESP_LOGI(TAG, "OCU keepalive stopped");
     });
@@ -138,13 +152,7 @@ OvmsVehicleVWeGolfInit::OvmsVehicleVWeGolfInit() {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
-
-    // Send OCU keepalive at ~5Hz while active. VW OSEK NM requires keepalives at
-    // ~200ms intervals; Ticker1 alone (1Hz) is too slow for the ECU to stay in network.
-    // SendOcuHeartbeat self-throttles (180ms min) against TX queue overflow on bus bursts.
-    if (m_ocu_active) {
-        SendOcuHeartbeat();
-    }
+    if (p_frame->MsgID == bap::egolf::kCanIdStatus) m_kcan_bcu_rx++;  // `wakeup` waits for the BCU
 
     uint8_t* d = p_frame->data.u8;
 
@@ -356,14 +364,32 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
         }
         case 0x583:  // ZV_02: central locking and door open states.
         {
-            // d[2] bit 1: locked externally. d[3] bits 4:0: trunk, rr, rl, fr, fl (1=open).
-            StdMetrics.ms_v_env_locked->SetValue((d[2] & 0x2) >> 1);
-            StdMetrics.ms_v_door_fl->SetValue((d[3] & 0x1) >> 0);
-            StdMetrics.ms_v_door_fr->SetValue((d[3] & 0x2) >> 1);
-            StdMetrics.ms_v_door_rl->SetValue((d[3] & 0x4) >> 2);
-            StdMetrics.ms_v_door_rr->SetValue((d[3] & 0x8) >> 3);
+            // d[7] bits 7:6: locking mode, 0x80 = locked, 0x40 = unlocked, for the fob, keyless entry
+            // and the interior central-lock button; other values not seen on-car, mode left as is.
+            // The mode stays locked when one door is unlocked by pulling its inside handle, so
+            // v.e.locked also checks every door's own lock bit (UpdateLocked).
+            // d[2] is a lock-state value, not a flag: 0x0A locked with the fob (alarm armed),
+            // 0x05 locked from inside (0x04 while a door is unlocked by its inside handle), 0x40
+            // partly unlocked (driver side, single fob press), 0x80 all unlocked; reading its bit 1
+            // alone showed a car locked from inside as unlocked.
+            // d[3] bits 4:0 (1 = open): tailgate, rear passenger side, rear driver side, passenger,
+            // driver. d[6] bit 2 / bit 4: rear door driver side / passenger side locked. Driver /
+            // passenger based like the window frames (OEM OCU); SideIndex() maps them to left / right.
+            if ((d[7] & 0xC0) == 0x80)
+                m_lock_mode = 1;
+            else if ((d[7] & 0xC0) == 0x40)
+                m_lock_mode = 0;
+            {
+                OvmsMetricBool* const door[4] = {StdMetrics.ms_v_door_fl, StdMetrics.ms_v_door_fr,
+                                                 StdMetrics.ms_v_door_rl, StdMetrics.ms_v_door_rr};
+                for (uint8_t seat = 0; seat < 4; seat++)
+                    door[SideIndex(seat)]->SetValue(((d[3] >> seat) & 0x1) != 0);
+            }
             StdMetrics.ms_v_door_trunk->SetValue((d[3] & 0x10) >> 4);
-            // ESP_LOGV(TAG, "0x0583 locked=%u fl=%u fr=%u rl=%u rr=%u trunk=%u", (d[2] & 0x2) >> 1,
+            m_door_lock[SideIndex(2)]->SetValue((d[6] & 0x04) != 0);
+            m_door_lock[SideIndex(3)]->SetValue((d[6] & 0x10) != 0);
+            UpdateLocked();
+            // ESP_LOGV(TAG, "0x0583 lock=0x%02x fl=%u fr=%u rl=%u rr=%u trunk=%u", d[7],
                      // d[3] & 0x1, (d[3] & 0x2) >> 1, (d[3] & 0x4) >> 2, (d[3] & 0x8) >> 3,
                      // (d[3] & 0x10) >> 4);
             break;
@@ -604,10 +630,8 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             //   //
             // }
 
-            // Front window heating active during remote pre-conditioning (bit 7). Follows the profile 0
-            // operation2 heater bit while climate runs; not set by the dashboard heater button.
-            tmp_u8 = ((uint8_t)(d[7] & 0x80) >> 7);
-            m_env_heated_front_window->SetValue(tmp_u8 == 0x1);
+            // Bit 7 is the BCU's front window heating request, not the heater state, so it is not
+            // decoded: xvg.v.env.heated_front_window comes from the BCU's ClimateState (0x12).
 
             // ESP_LOGV(TAG, "0x0594 charging=%d timer=%d type=%s setpoint=%.1f°C",
                      // StdMetrics.ms_v_charge_inprogress->AsBool(),
@@ -633,6 +657,10 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             if (d[0] | d[1] | d[2] | d[3] | d[4] | d[5] | d[6] | d[7]) m_oem_ocu_idle_ticks = 0;
             break;
         }
+        case 0x17F00067:  // the OCU's KN frame, every 500 ms while it is awake
+        case 0x1B000067:  // NM from the OCU's node (OVMS never sends as node 0x67)
+            m_oem_ocu_idle_ticks = 0;
+            break;
         case 0x5CA:  // HV battery energy content. 11-bit, factor 50 Wh → kWh.
         {
             // Near-max raw value (upper 7 bits of d[2] all set) is a startup sentinel
@@ -674,10 +702,13 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
                      // StdMetrics.ms_v_bat_range_ideal->AsInt());
             break;
         }
-        case 0x65A:  // BCM_01: bonnet/hood open indicator (MHWIVSchalter, d[4] bit 0).
+        case 0x65A:  // BCM_01: bonnet/hood open.
         {
-            StdMetrics.ms_v_door_hood->SetValue(d[4] & 0x1);
-            // ESP_LOGV(TAG, "0x065A hood=%u", d[4] & 0x1);
+            // d[3] bit 7: bonnet switch, set as soon as the release pops the bonnet and clear when it is
+            // closed (the bit the OEM OCU reads). d[4] bit 0 (MHWIVSchalter) is set exactly 10 s later and
+            // stayed set after closing with the ignition off, so it is not used.
+            StdMetrics.ms_v_door_hood->SetValue((d[3] & 0x80) != 0);
+            // ESP_LOGV(TAG, "0x065A hood=%u", (d[3] & 0x80) != 0);
             break;
         }
         case 0x66E:  // InnenTemp: cabin interior temperature sensor.
@@ -756,12 +787,21 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
                 // ESP_LOGV(TAG, "0x06B7 parktime=%u", tmp_u32);
             }
 
-            tmp_u8 = ((uint8_t)(d[7] & 0xff) << 0) |
-                     0;  // outerTemp Faktor 0.5 Offset -50, Minimum -50, Maximum 75 [°C] Initial 77
-            tmp_u8 = (uint8_t)tmp_u8;
-            tmp_f32 = ((float)tmp_u8) * 0.5F - 50.0F;
-            StandardMetrics.ms_v_env_temp->SetValue(tmp_f32);  // working
-            // ESP_LOGV(TAG, "0x06B7 outside=%.1f°C", tmp_f32);
+            // Outside temperature filtered by the cluster (the value the dashboard shows): byte 7, raw x 0.5 - 50 °C.
+            // Byte 6 bit 7 marks it invalid (set on the first frame after a wake); raw 0xFD-0xFF = unsupported /
+            // invalid / error. Like the OEM telematics unit, use it only while terminal 15 is on; while it is off,
+            // v.e.temp comes from the unfiltered sensor value in 0x5E1.
+            if (m_kl15_on && !(d[6] & 0x80) && d[7] < 0xFD)
+                StandardMetrics.ms_v_env_temp->SetValue(d[7] * 0.5F - 50.0F);
+            break;
+        }
+        case 0x5E1:  // Klima_Sensor_02: outside temperature sensor, unfiltered
+        {
+            // Byte 0, raw x 0.5 - 50 °C; 0xFD-0xFF = unsupported / invalid / error. Used for v.e.temp while terminal
+            // 15 is off, as the OEM telematics unit does (the filtered 0x6B7 value while it is on).
+            if (p_frame->FIR.B.DLC < 1) break;
+            if (!m_kl15_on && d[0] < 0xFD)
+                StandardMetrics.ms_v_env_temp->SetValue(d[0] * 0.5F - 50.0F);
             break;
         }
         case 0x391:  // OBD_01: drivetrain READY status
@@ -776,6 +816,49 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             m_drivetrain_ready = (d[7] & 0x20) != 0;
             StandardMetrics.ms_v_env_on->SetValue(m_kl15_on && m_drivetrain_ready);
             // ESP_LOGV(TAG, "0x391 READY=%u", m_drivetrain_ready);
+            break;
+        }
+        case 0x3D0:  // TSG_FT_01: driver's door
+        case 0x3D1:  // TSG_BT_01: passenger's door
+        case 0x3CE:  // TSG_HFS_01: rear door, driver side
+        case 0x3CF:  // TSG_HBFS_01: rear door, passenger side
+        {
+            // d[3]: window position in 0.5 % steps (0 = closed, ~200 = fully open). d[4] bit 7: position
+            // valid (clear in the first frames after a wake: keep the last value); bit 2: window at its
+            // closed stop (the rear windows read 2 there). d[0] bit 1: door locked, front doors only (the
+            // rear frames' bit stays 0 even when locked; the rear locks come from 0x583).
+            if (p_frame->FIR.B.DLC < 5) break;
+            const uint8_t seat = p_frame->MsgID == 0x3D0 ? 0 : p_frame->MsgID == 0x3D1 ? 1
+                               : p_frame->MsgID == 0x3CE ? 2 : 3;
+            const uint8_t idx = SideIndex(seat);
+            if (seat < 2) {
+                m_door_lock[idx]->SetValue((d[0] & 0x02) != 0);
+                UpdateLocked();
+            }
+            if (d[4] & 0x80) {
+                const int pct = (d[4] & 0x04) ? 0 : (d[3] + 1) / 2;
+                m_window[idx]->SetValue(pct > 100 ? 100 : pct);
+            }
+            break;
+        }
+        case 0x3D5:  // Licht_Anf_01: light requests
+        {
+            // d[2] bit 6: light switch in the side-light position.
+            if (p_frame->FIR.B.DLC < 3) break;
+            m_sidelights->SetValue((d[2] & 0x40) != 0);
+            break;
+        }
+        case 0x32A:  // LH_EPS_01: steering
+        {
+            // d[5] bits 1-2: steering side. 1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM
+            // OCU firmware; confirmed on a UK RHD car 2026-11-25: the driver's window showed as fr). Other
+            // values keep the last known side.
+            if (p_frame->FIR.B.DLC < 6) break;
+            const uint8_t side = (d[5] >> 1) & 0x3;
+            if (side == 1 || side == 2) {
+                m_rhd = side == 2;
+                m_rhd_metric->SetValue(m_rhd);
+            }
             break;
         }
         case 0x3C0:  // clamp status received
@@ -815,6 +898,17 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     }
 }
 
+// v.e.locked: the locking mode (0x583 d[7]) is locked and every door reports itself locked. On a car
+// locked from inside, pulling a door's inside handle unlocks only that door while the mode stays
+// locked (on-car 2026-11-22); the mode alone would then still read "locked".
+void OvmsVehicleVWeGolf::UpdateLocked() {
+    if (m_lock_mode < 0) return;
+    bool locked = m_lock_mode == 1;
+    for (OvmsMetricBool* door : m_door_lock)
+        locked = locked && door->AsBool();
+    StdMetrics.ms_v_env_locked->SetValue(locked);
+}
+
 // ---------------------------------------------------------------------------
 // Periodic tickers
 // ---------------------------------------------------------------------------
@@ -829,8 +923,8 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
 
     bool bus_alive = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
     bool just_went_idle = (m_bus_idle_ticks == VWEGOLF_BUS_TIMEOUT_SECS);
-    ESP_LOGV(TAG, "Ticker1: bus_idle=%u alive=%d ocu=%d", m_bus_idle_ticks, bus_alive,
-             m_ocu_active);
+    ESP_LOGV(TAG, "Ticker1: bus_idle=%u alive=%d wake=%d", m_bus_idle_ticks, bus_alive,
+             m_wake_session);
 
     // When the bus goes silent the car is asleep: clear the awake / drivable state as a
     // backstop in case the terminal frames stopped before signalling the off transition.
@@ -856,36 +950,26 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
 
-    // Clear OCU node presence on either condition:
-    //   1. Bus went idle (no frames for VWEGOLF_BUS_TIMEOUT_SECS) — no one to hear us.
-    //   2. OEM OCU is present — it owns 0x5A7, our TX would collide on arbitration.
-    // Without (2), m_ocu_active stays set across an entire drive cycle whenever the
-    // bus never idles, and the next RX frame triggers a heartbeat that collides with
-    // the OEM OCU every time. Do NOT clear metrics — decoders own them; stale-expire
-    // handles freshness. (Clearing charge_inprogress here would falsely show "not
-    // charging" during CCS DC, which keeps KCAN silent while actively charging.)
-    bool oem_ocu_present = m_oem_ocu_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
-
-    if (m_ocu_active) {
-        if (m_ocu_session_secs < 255) m_ocu_session_secs++;
-        if (m_ocu_grace_secs < 255) m_ocu_grace_secs++;
-    }
-    bool grace_expired = m_ocu_grace_secs < 255 && m_ocu_grace_secs >= VWEGOLF_OCU_ACK_GRACE_SECS;
-    bool cap_expired = m_ocu_session_secs >= VWEGOLF_OCU_SESSION_CAP_SECS;
-
-    if (m_ocu_active && (just_went_idle || oem_ocu_present || grace_expired || cap_expired)) {
-        m_ocu_active = false;
-        const char* reason = just_went_idle    ? "KCAN idle"
-                             : oem_ocu_present ? "OEM OCU active"
-                             : grace_expired   ? "ACK grace expired"
-                                               : "session cap";
-        ESP_LOGI(TAG, "OCU presence cleared: %s", reason);
-    }
-
-    // Guard: only heartbeat when we've joined the bus and the bus has live traffic.
-    if (m_ocu_active && bus_alive) {
-        SendNmAlive();
-        SendOcuHeartbeat();
+    // `wakeup` session: once a second, the NM wake request (unless a battery-control command holds its
+    // own) and the 0x5A7 frame (not while the car's own OCU is present). Ends after
+    // VWEGOLF_WAKE_HOLD_SECS with a release frame, or when the bus has gone idle. Do NOT clear metrics
+    // here — decoders own them; stale-expire handles freshness. (Clearing charge_inprogress would
+    // falsely show "not charging" during CCS DC, which keeps KCAN silent while actively charging.)
+    if (m_wake_session) {
+        if (m_wake_secs < 255) m_wake_secs++;
+        if (just_went_idle) {
+            EndWakeSession("KCAN idle", false);
+        } else if (m_wake_secs >= VWEGOLF_WAKE_HOLD_SECS) {
+            EndWakeSession("hold time over", bus_alive);
+        } else if (bus_alive) {
+            if (!m_batctrl.WakeActive()) SendWakeNm(false);
+            if (m_oem_ocu_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) {
+                SendOcuHeartbeat();
+            } else if (!m_wake_ocu_noted) {
+                m_wake_ocu_noted = true;
+                ESP_LOGI(TAG, "Wake session: the car's OCU is active, no 0x5A7 from OVMS");
+            }
+        }
     }
 
     // Drive the climate controller's wake + retry-until-confirmed state machine. It is
@@ -936,34 +1020,51 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandPanic() {
     return Success;
 }
 
-void OvmsVehicleVWeGolf::WakeKcanBus() {
-    ESP_LOGI(TAG, "WakeKcanBus: asserting dominant bits on KCAN");
+static uint32_t WakeNowMs() {
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
 
-    // Reset the KCAN controller to clear any stuck frame from the TWAI HW TX FIFO.
-    // A stale heartbeat left from the prior session occupies the FIFO slot; on a sleeping
-    // bus it can never drain (no ACK), so the wake frame queues behind it and never
-    // produces dominant bits. Stop/Start preserves mode and speed.
-    m_can3->Reset();
+bool OvmsVehicleVWeGolf::WakeKcanBus() {
+    // Reset the KCAN controller to clear any stuck frame from its TX buffers. A stale frame left
+    // from the prior session occupies the slot; on a sleeping bus it can never drain (no ACK), so
+    // the wake frame queues behind it and never produces dominant bits. Stop/Start preserves mode
+    // and speed.
+    if (m_can3->Reset() != ESP_OK) {
+        ESP_LOGE(TAG, "Wakeup: could not restart the KCAN controller");
+        return false;
+    }
     vTaskDelay(pdMS_TO_TICKS(5));
 
-    uint8_t data[8] = {0x40, 0x00, 0x01, 0x1F, 0x00, 0x00, 0x00, 0x00};
-    m_can3->WriteExtended(0x17330301, 8, data, pdMS_TO_TICKS(50));
+    // NM wake request as the spare node, reason "status" (egolf/nm.h): 7D 00 41 87 44 00 00 00.
+    // The first frame on a sleeping bus is never acknowledged (the driver drops it once error-passive),
+    // but its retries wake the transceivers, so the same frame 50 ms later gets through.
+    ESP_LOGI(TAG, "Wakeup: NM wake as node 0x%02X", VWEGOLF_NM_WAKE_NODE);
+    m_wake_nm.Start(vwegolf_nm::REASON_STATUS, WakeNowMs());
+    SendWakeNm(false);
     vTaskDelay(pdMS_TO_TICKS(50));
+    SendWakeNm(false);
 
-    data[0] = 0x67;
-    data[1] = 0x10;
-    data[2] = 0x41;
-    data[3] = 0x84;
-    data[4] = 0x14;
-    data[5] = 0x00;
-    data[6] = 0x00;
-    data[7] = 0x00;
-    m_can3->WriteExtended(0x1B000067, 8, data, pdMS_TO_TICKS(50));
-    vTaskDelay(pdMS_TO_TICKS(100));
+    m_wake_secs = 0;
+    m_wake_ocu_noted = false;
+    m_wake_session = true;
+    return true;
+}
 
-    m_ocu_active = true;
-    m_ocu_session_secs = 0;
-    m_ocu_grace_secs = 255;
+void OvmsVehicleVWeGolf::SendWakeNm(bool release) {
+    uint8_t data[8];
+    if (release)
+        m_wake_nm.Release(WakeNowMs(), data);
+    else
+        m_wake_nm.Frame(WakeNowMs(), data);
+    m_can3->WriteExtended(m_wake_nm.Id(), 8, data, pdMS_TO_TICKS(50));
+}
+
+void OvmsVehicleVWeGolf::EndWakeSession(const char* why, bool release) {
+    if (!m_wake_session) return;
+    m_wake_session = false;
+    // Withdraw the wake request, as the OCU does, unless a battery-control command still holds it.
+    if (release && !m_batctrl.WakeActive()) SendWakeNm(true);
+    ESP_LOGI(TAG, "Wake session ended: %s", why);
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {
@@ -971,27 +1072,32 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {
         ESP_LOGI(TAG, "Wakeup: KCAN already active");
         return Success;
     }
-    WakeKcanBus();
-    return Success;
+    const uint32_t bcu_before = m_kcan_bcu_rx;
+    if (!WakeKcanBus()) return Fail;
+
+    // Report success only once the battery-control unit is heard on KCAN: other nodes also wake
+    // briefly from a wake frame that never got through.
+    for (int waited = 0;; waited += 100) {
+        if (m_kcan_bcu_rx != bcu_before) {
+            ESP_LOGI(TAG, "Wakeup: BCU answered within %d ms", waited + 100);
+            return Success;
+        }
+        if (waited >= VWEGOLF_WAKE_ANSWER_MS) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGW(TAG, "Wakeup failed: no answer from the BCU within %d ms", VWEGOLF_WAKE_ANSWER_MS);
+    EndWakeSession("no answer", false);
+    return Fail;
 }
 
 void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
-    // Hard gate: OEM OCU owns 0x5A7. If it's alive, our TX collides on arbitration
-    // every frame (identical ID) — TEC climbs on no-ACK until bus-off. Stand down
-    // until the OEM OCU has been silent for >= VWEGOLF_BUS_TIMEOUT_SECS.
+    // The OCU's 0x5A7 (Licht_Anf_01), sent once a second from Ticker1 during a `wakeup` session, like
+    // the OCU's own 1 s cycle. All zero unless a mirror / lock / horn request is pending.
+    // Hard gate: the car's OCU sends 0x5A7 too. Two senders with different data on one id cause bus
+    // errors, so stand down until the OEM OCU has been silent for >= VWEGOLF_BUS_TIMEOUT_SECS.
     if (m_oem_ocu_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
         return;
     }
-
-    // Self-throttle: minimum 180 ms between sends regardless of caller (Ticker1,
-    // incoming-frame hook, or any future call site). Guards against TX queue overflow
-    // during NM wake bursts and ensures Ticker1 can't double-fire on top of the
-    // incoming-frame path.
-    uint32_t now = xTaskGetTickCount();
-    if ((now - m_last_heartbeat_tick) * portTICK_PERIOD_MS < 180) {
-        return;
-    }
-    m_last_heartbeat_tick = now;
 
     uint8_t tmp_u8 = 0;
 
@@ -1050,14 +1156,6 @@ void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
     m_can3->WriteStandard(0x5A7, 8, data);
     ESP_LOGV(TAG, "Heartbeat 0x5A7: %02x %02x %02x %02x %02x %02x %02x %02x", data[0], data[1],
              data[2], data[3], data[4], data[5], data[6], data[7]);
-}
-
-void OvmsVehicleVWeGolf::SendNmAlive() {
-    // Ring drops silent nodes after a few cadences; a one-shot alive on wake survives
-    // long enough for warm-bus commands. The OEM 0x67 cadence is ~1.3 s (observed on-car),
-    // which Ticker1's 1 Hz tick matches.
-    uint8_t data[8] = {0x67, 0x10, 0x41, 0x84, 0x14, 0x00, 0x00, 0x00};
-    m_can3->WriteExtended(0x1B000067, 8, data);
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool enable) {

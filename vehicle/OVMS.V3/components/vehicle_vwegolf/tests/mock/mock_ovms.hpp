@@ -26,7 +26,9 @@
 // FreeRTOS stubs (only the bits used in vehicle_vwegolf.cpp)
 // ---------------------------------------------------------------------------
 typedef uint32_t TickType_t;
-inline void vTaskDelay(TickType_t) {}
+// Optional test hook run on every vTaskDelay, e.g. to let the "car" answer while `wakeup` waits.
+extern std::function<void(TickType_t)> g_delay_hook;
+inline void vTaskDelay(TickType_t t) { if (g_delay_hook) g_delay_hook(t); }
 inline TickType_t pdMS_TO_TICKS(uint32_t ms) { return ms; }
 extern uint32_t g_tick_count;
 inline TickType_t xTaskGetTickCount() { return g_tick_count; }
@@ -80,7 +82,10 @@ struct canbus {
         return LogTx(true, id, len, data);
     }
     CAN_errorstate_t GetErrorState() { return error_state; }
-    esp_err_t Reset() { return ESP_OK; }
+    // Reset() result and call count, so tests can exercise a failed controller restart.
+    esp_err_t reset_result = ESP_OK;
+    int       reset_count  = 0;
+    esp_err_t Reset() { reset_count++; return reset_result; }
 
  private:
     esp_err_t LogTx(bool ext, uint32_t id, uint8_t len, uint8_t* data) {
@@ -112,6 +117,7 @@ extern OvmsNotify MyNotify;
 static constexpr int Minutes = 0;
 static constexpr int Amps    = 0;
 static constexpr int Celcius = 0;  // OVMS spells it 'Celcius'
+static constexpr int Percentage = 0;
 
 struct CAN_frame_t {
     canbus*    origin   = nullptr;
@@ -224,6 +230,8 @@ struct StandardMetricsType {
     OvmsMetricBool*   ms_v_env_awake            = new OvmsMetricBool("ms_v_env_awake");
     OvmsMetricBool*   ms_v_env_locked           = new OvmsMetricBool("ms_v_env_locked");
     OvmsMetricBool*   ms_v_env_hvac             = new OvmsMetricBool("ms_v_env_hvac");
+    OvmsMetricBool*   ms_v_env_heating          = new OvmsMetricBool("ms_v_env_heating");
+    OvmsMetricBool*   ms_v_env_cooling          = new OvmsMetricBool("ms_v_env_cooling");
     OvmsMetricBool*   ms_v_env_charging12v      = new OvmsMetricBool("ms_v_env_charging12v");
     OvmsMetricInt*    ms_v_env_parktime         = new OvmsMetricInt("ms_v_env_parktime");
     // Doors
@@ -257,9 +265,12 @@ extern StandardMetricsType StandardMetrics;
 // ---------------------------------------------------------------------------
 // Metric registry (subset) — InitInt creates a standalone custom metric.
 // ---------------------------------------------------------------------------
+static constexpr int SM_STALE_NONE = 0;
 static constexpr int SM_STALE_MIN = 60;
+static constexpr int SM_STALE_MID = 120;
+static constexpr int SM_STALE_HIGH = 3600;
 struct OvmsMetrics {
-    OvmsMetricInt* InitInt(const char* name, int /*autostale*/ = 0, int value = 0) {
+    OvmsMetricInt* InitInt(const char* name, int /*autostale*/ = 0, int value = 0, int /*units*/ = 0) {
         // Real OVMS metrics are singletons by name owned by the framework for the process
         // lifetime; mirror that so repeated registrations return the same object and the harness
         // owns every allocation (no per-vehicle leak — the registry frees them at exit).
@@ -275,6 +286,14 @@ struct OvmsMetrics {
         auto& slot = registry[name];
         if (!slot) slot.reset(new OvmsMetricBool(name));
         slot->SetValue(value);
+        return slot.get();
+    }
+    // InitString mirrors the others for string custom metrics (e.g. xvg.v.env.climate.state).
+    OvmsMetricString* InitString(const char* name, int /*autostale*/ = 0, const char* value = nullptr) {
+        static std::map<std::string, std::unique_ptr<OvmsMetricString>> registry;
+        auto& slot = registry[name];
+        if (!slot) slot.reset(new OvmsMetricString(name));
+        if (value) slot->SetValue(value);
         return slot.get();
     }
 };

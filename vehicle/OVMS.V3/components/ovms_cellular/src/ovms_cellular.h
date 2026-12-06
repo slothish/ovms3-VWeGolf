@@ -181,6 +181,9 @@ class modem : public pcp, public InternalRamAllocated
     bool                   m_gps_hot_start;
 
     bool                   m_gps_enabled;           // = config modem enable.gps
+    bool                   m_gsmtime_enabled;       // = config modem enable.gsmtime
+    bool                   m_autotz_enabled;        // = config modem enable.autotz
+    std::string            m_auto_tz;               // last received NITZ timezone string
     gps_usermode_t         m_gps_usermode;          // manual GPS control status
     int                    m_gps_parkpause;         // = config modem gps.parkpause (seconds, 0=off)
     int                    m_gps_holiday;           // = config modem gps.parkholiday (days, 0=off), parking days threshold to consider as holiday
@@ -190,6 +193,8 @@ class modem : public pcp, public InternalRamAllocated
     int                    m_gps_holiday_multi;     // = config modem gps.parkholiday.multi (factor, default 3), multiplier for holiday mode
     int                    m_gps_reactlock;         // = config modem gps.reactlock (minutes, default 5)
     bool                   m_gps_awake_start;       // start GPS when vehicle awakes
+    bool                   m_ota_flashing;          // true = OTA flash in progress (pause status poller & NMEA)
+    bool                   m_nmea_ota_paused;       // true = NMEA was paused for OTA flash
     OvmsMutex              m_gps_mutex;             // lock for start/stop NMEA
 
     OvmsMutex              m_cmd_mutex;             // lock for the CMD channel
@@ -252,6 +257,7 @@ class modem : public pcp, public InternalRamAllocated
     void SetSignalQuality(int newsq);
     void ClearNetMetrics();
     void UpdateNetMetrics();
+    void SetAutoTimezone(int quarters);
 
   public:
     // Development assistance functions

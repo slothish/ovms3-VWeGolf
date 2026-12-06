@@ -38,12 +38,14 @@ static const char *TAG = "cellular";
 #include <locale>
 #include "ovms_cellular.h"
 #include "ovms_peripherals.h"
+#include "ovms_netmanager.h"
 #include "metrics_standard.h"
 #include "ovms_config.h"
 #include "ovms_events.h"
 #include "ovms_notify.h"
 #include "ovms_boot.h"
 #include "ovms_config.h"
+#include "ovms_time.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 // Global convenience variables
@@ -58,8 +60,8 @@ static const int s_netloss_retry_limit = 3;
 // General utility functions
 
 #define GPS_SHALL_START() \
-  (m_gps_usermode == GUM_START || (m_gps_usermode == GUM_DEFAULT && m_gps_enabled && \
-    (m_gps_parkpause <= 0 || StdMetrics.ms_v_env_parktime->AsInt() < m_gps_parkpause)))
+  (!m_ota_flashing && (m_gps_usermode == GUM_START || (m_gps_usermode == GUM_DEFAULT && m_gps_enabled && \
+    (m_gps_parkpause <= 0 || StdMetrics.ms_v_env_parktime->AsInt() < m_gps_parkpause))))
 #define GPS_SHALL_STOP() \
   (m_gps_usermode == GUM_STOP || (m_gps_usermode == GUM_DEFAULT && m_gps_enabled && \
     (m_gps_parkpause > 0 && StdMetrics.ms_v_env_parktime->AsInt() >= m_gps_parkpause)))
@@ -122,7 +124,7 @@ void modem::Task()
   {
   modem_or_uart_event_t event;
   uart_event_type_t last_err_type = UART_EVENT_MAX;
-  uint8_t data[128];
+  uint8_t data[256];
 
   // Init UART:
   ESP_LOGD(TAG, "UART init");
@@ -149,6 +151,21 @@ void modem::Task()
     (QueueHandle_t*)&m_queue,
     ESP_INTR_FLAG_LEVEL2);
 
+  // Lower RX FIFO full threshold from ESP-IDF default (120/128 bytes = 0.69ms margin)
+  // to 32 bytes (96 bytes = 8.33ms margin at 115200 baud) to prevent hardware FIFO
+  // overflows during SPI flash write operations when hardware flow control is unavailable:
+  uart_intr_config_t uart_intr = {};
+  uart_intr.intr_enable_mask = UART_RXFIFO_FULL_INT_ENA_M
+                               | UART_RXFIFO_TOUT_INT_ENA_M
+                               | UART_FRM_ERR_INT_ENA_M
+                               | UART_RXFIFO_OVF_INT_ENA_M
+                               | UART_BRK_DET_INT_ENA_M
+                               | UART_PARITY_ERR_INT_ENA_M;
+  uart_intr.rx_timeout_thresh = 10;
+  uart_intr.txfifo_empty_intr_thresh = 10;
+  uart_intr.rxfifo_full_thresh = 32;
+  uart_intr_config(m_uartnum, &uart_intr);
+
   // Queue processing loop:
   while (m_task)
     {
@@ -159,9 +176,20 @@ void modem::Task()
         // Must be a UART event
         switch(event.uart.type)
           {
+          case UART_BUFFER_FULL:
+            m_err_uart_buffer_full++;
+            if (last_err_type != event.uart.type || m_err_uart_buffer_full % 16 == 0)
+              ESP_LOGW(TAG, "UART ring buffer full [cnt=%u]", m_err_uart_buffer_full);
+            last_err_type = event.uart.type;
+            FALLTHROUGH;
+
           case UART_DATA:
             {
             size_t buffered_size = event.uart.size;
+            if (event.uart.type == UART_BUFFER_FULL || buffered_size == 0)
+              uart_get_buffered_data_len(m_uartnum, &buffered_size);
+            if (buffered_size == 0 && event.uart.type == UART_BUFFER_FULL)
+              uart_flush(m_uartnum);
             while (buffered_size > 0)
               {
               if (buffered_size>sizeof(data)) buffered_size = sizeof(data);
@@ -192,14 +220,6 @@ void modem::Task()
             m_err_uart_fifo_ovf++;
             if (last_err_type != event.uart.type || m_err_uart_fifo_ovf % 16 == 0)
               ESP_LOGW(TAG, "UART hw fifo overflow [cnt=%u]", m_err_uart_fifo_ovf);
-            last_err_type = event.uart.type;
-            break;
-
-          case UART_BUFFER_FULL:
-            uart_flush(m_uartnum);
-            m_err_uart_buffer_full++;
-            if (last_err_type != event.uart.type || m_err_uart_buffer_full % 16 == 0)
-              ESP_LOGW(TAG, "UART ring buffer full [cnt=%u]", m_err_uart_buffer_full);
             last_err_type = event.uart.type;
             break;
 
@@ -341,10 +361,15 @@ modem::modem(const char* name, uart_port_t uartnum, int baud, int rxpin, int txp
   m_nmea = NULL;
   m_gps_hot_start = false;
   m_gps_enabled = false;
+  m_gsmtime_enabled = false;
+  m_autotz_enabled = false;
+  m_auto_tz.clear();
   m_gps_usermode = GUM_DEFAULT;
   m_gps_parkpause = 0;
   m_gps_stopticker = 0;
   m_gps_startticker = 0;
+  m_ota_flashing = false;
+  m_nmea_ota_paused = false;
   m_mux = NULL;
   m_ppp = NULL;
   m_driver = NULL;
@@ -364,6 +389,9 @@ modem::modem(const char* name, uart_port_t uartnum, int baud, int rxpin, int txp
   MyEvents.RegisterEvent(TAG, "system.modem.gpsstop", std::bind(&modem::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG, "system.modem.gotgps", std::bind(&modem::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG, "system.modem.gpsstart", std::bind(&modem::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG, "ota.flash.starting", std::bind(&modem::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG, "ota.flash.done", std::bind(&modem::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG, "ota.flash.abort", std::bind(&modem::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG, "config.mounted", std::bind(&modem::ConfigChanged, this, _1, _2));
   MyEvents.RegisterEvent(TAG, "config.changed", std::bind(&modem::ConfigChanged, this, _1, _2));
   ConfigChanged("config.mounted", NULL);
@@ -491,6 +519,13 @@ void modem::SupportSummary(OvmsWriter* writer, bool debug /*=FALSE*/)
     // writer->printf("    GSM Registration:   %s\n",ModemNetRegName(m_netreg_d[NRT_GSM]));
     // writer->printf("    GPRS Registration:  %s\n",ModemNetRegName(m_netreg_d[NRT_GPRS]));
     // writer->printf("    EPS Registration:   %s\n",ModemNetRegName(m_netreg_d[NRT_EPS]));
+    if (debug)
+      {
+      writer->printf("    Time: %s\n",
+        MyConfig.GetParamValueBool("modem", "enable.gsmtime", false) ? "enabled" : "disabled");
+      writer->printf("    Auto TZ: %s\n",
+        MyConfig.GetParamValueBool("modem", "enable.autotz", false) ? "enabled" : "disabled");
+      }
     }
 
   writer->printf("  State: %s\n", ModemState1Name(m_state1));
@@ -546,6 +581,9 @@ void modem::SupportSummary(OvmsWriter* writer, bool debug /*=FALSE*/)
     if (m_ppp->m_connected)
       {
       writer->printf("  PPP: Connected on channel: #%d\n", m_ppp->m_channel);
+      writer->printf("     Online: %s (V2/V3 check: %s)\n",
+        MyNetManager.IsModemOnline() ? "yes" : "no",
+        MyNetManager.IsV2V3ConnCheckEnabled() ? "enabled" : "disabled");
       }
     else
       {
@@ -1084,7 +1122,10 @@ modem::modem_state1_t modem::State1Ticker1()
         return NetLoss;
         }
       if ((m_mux != NULL)&&(m_state1_ticker>5)&&((m_state1_ticker % 30) == 0))
-        { m_driver->StatusPoller(); }
+        {
+        if (!m_ota_flashing)
+          { m_driver->StatusPoller(); }
+        }
       break;
 
     case NetDeepSleep:
@@ -1274,6 +1315,61 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
         {
         SetProvider(line.substr(qp+1,qp2-qp-1));
         }
+      }
+    }
+  else if (line.compare(0, 7, "+CCLK: ") == 0)
+    {
+    // Format: +CCLK: "yy/MM/dd,hh:mm:ss±zz"
+    // e.g. +CCLK: "24/11/02,16:45:00+08"
+    // zz is timezone offset from GMT in 15-minute quarters
+    size_t q1 = line.find('"');
+    if (q1 != string::npos)
+      {
+      size_t q2 = line.find('"', q1 + 1);
+      if (q2 != string::npos && q2 >= q1 + 18)
+        {
+        std::string ts = line.substr(q1 + 1, q2 - q1 - 1);
+        size_t comma = ts.find(',');
+        if (comma != string::npos)
+          {
+          size_t tz_pos = ts.find_first_of("+-", comma);
+          if (tz_pos != string::npos && tz_pos + 2 < ts.length())
+            {
+            char sign = ts[tz_pos];
+            int quarters = atoi(ts.substr(tz_pos + 1, 2).c_str());
+            if (sign == '-') quarters = -quarters;
+
+            int yy=0, MM=0, dd=0, hh=0, mm=0, ss=0;
+            if (sscanf(ts.c_str(), "%2d/%2d/%2d,%2d:%2d:%2d", &yy, &MM, &dd, &hh, &mm, &ss) == 6)
+              {
+              if (yy >= 20 && yy < 80 && MM >= 1 && MM <= 12 && dd >= 1 && dd <= 31)
+                {
+                SetAutoTimezone(quarters);
+                if (m_gsmtime_enabled)
+                  {
+                  int year = 2000 + yy;
+                  unsigned long jd = dd-32075+1461L*(year+4800+(MM-14)/12)/4+367*(MM-2-(MM-14)/12*12)/12-3*((year+4900+(MM-14)/12)/100)/4;
+                  int64_t local_sec = (int64_t)(jd - 2440588L) * 86400L + (hh * 3600) + (mm * 60) + ss;
+                  int64_t utc_sec = local_sec - (quarters * 15 * 60);
+                  MyTime.Set(TAG, 3, true, (time_t)utc_sec);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  else if (line.compare(0, 7, "+CTZV: ") == 0 || line.compare(0, 8, "+CTZEU: ") == 0)
+    {
+    // Format: +CTZV: <tz> or +CTZEU: <tz>,<dst>
+    size_t start = line.find_first_of("+-");
+    if (start != string::npos && start + 2 < line.length())
+      {
+      char sign = line[start];
+      int quarters = atoi(line.substr(start + 1, 2).c_str());
+      if (sign == '-') quarters = -quarters;
+      SetAutoTimezone(quarters);
       }
     }
 
@@ -1714,8 +1810,15 @@ void modem::Ticker(std::string event, void* data)
     {
     if (!m_nmea && m_gps_enabled && m_gps_usermode == GUM_DEFAULT)
       {
-      ESP_LOGI(TAG, "Scheduled GPS start");
-      StartNMEA();
+      if (m_ota_flashing)
+        {
+        m_nmea_ota_paused = true;
+        }
+      else
+        {
+        ESP_LOGI(TAG, "Scheduled GPS start");
+        StartNMEA();
+        }
       }
     else
       {
@@ -1723,7 +1826,7 @@ void modem::Ticker(std::string event, void* data)
       }
     }
 
-    if (!m_nmea && m_gps_enabled && m_gps_usermode == GUM_DEFAULT &&
+    if (!m_nmea && !m_ota_flashing && m_gps_enabled && m_gps_usermode == GUM_DEFAULT &&
         m_gps_parkpause > 0 && StdMetrics.ms_v_env_on->AsBool() == false &&
         m_gps_reactivate > 0 &&
         m_gps_startticker == 0 && m_gps_stopticker == 0)
@@ -1748,13 +1851,43 @@ void modem::EventListener(std::string event, void* data)
       SendSetState1(PoweringOff); // We are not in the task, so queue the state change
       }
     }
+  else if (event == "ota.flash.starting")
+    {
+    m_ota_flashing = true;
+    if (m_nmea != NULL)
+      {
+      ESP_LOGI(TAG, "OTA flash starting: pausing GPS NMEA stream");
+      m_nmea_ota_paused = true;
+      StopNMEA();
+      }
+    }
+  else if (event == "ota.flash.done" || event == "ota.flash.abort")
+    {
+    m_ota_flashing = false;
+    if (m_nmea_ota_paused)
+      {
+      m_nmea_ota_paused = false;
+      if (!m_nmea && GPS_SHALL_START())
+        {
+        ESP_LOGI(TAG, "OTA flash ended: resuming GPS NMEA stream");
+        StartNMEA();
+        }
+      }
+    }
   else if (event == "vehicle.on")
     {
     if (!m_nmea && m_gps_enabled && m_gps_usermode == GUM_DEFAULT)
       {
-      ESP_LOGI(TAG, "Vehicle switched on, starting GPS");
       m_gps_startticker = 0;
-      StartNMEA();
+      if (m_ota_flashing)
+        {
+        m_nmea_ota_paused = true;
+        }
+      else
+        {
+        ESP_LOGI(TAG, "Vehicle switched on, starting GPS");
+        StartNMEA();
+        }
       }
     m_gps_stopticker = 0;
     }
@@ -1768,7 +1901,7 @@ void modem::EventListener(std::string event, void* data)
     }
   else if (event == "system.modem.gpsstop")
     {
-    if (m_gps_enabled && m_gps_usermode == GUM_DEFAULT && m_gps_parkpause > 0 && StdMetrics.ms_v_env_on->AsBool() == false)
+    if (!m_ota_flashing && m_gps_enabled && m_gps_usermode == GUM_DEFAULT && m_gps_parkpause > 0 && StdMetrics.ms_v_env_on->AsBool() == false)
       {
       int gps_reactivate_delay = m_gps_reactivate * 60;
       if (m_gps_holiday > 0 && m_gps_holiday_multi > 0 &&
@@ -1803,10 +1936,17 @@ void modem::EventListener(std::string event, void* data)
     {
     if (!m_nmea && m_gps_enabled && m_gps_usermode == GUM_DEFAULT && m_gps_parkpause > 0 && m_gps_awake_start && StdMetrics.ms_v_env_on->AsBool() == false)
       {
-      ESP_LOGI(TAG, "Vehicle awake, starting GPS");
       m_gps_startticker = 0;
-      StartNMEA();
-      m_gps_stopticker = m_gps_reactlock * 60;  // default 5 minutes
+      if (m_ota_flashing)
+        {
+        m_nmea_ota_paused = true;
+        }
+      else
+        {
+        ESP_LOGI(TAG, "Vehicle awake, starting GPS");
+        StartNMEA();
+        m_gps_stopticker = m_gps_reactlock * 60;  // default 5 minutes
+        }
       }
     }
   }
@@ -1817,6 +1957,30 @@ void modem::ConfigChanged(std::string event, void* data)
 
   if (!param || param->GetName() == "modem")
     {
+    m_gsmtime_enabled = MyConfig.GetParamValueBool("modem", "enable.gsmtime", false);
+    bool enable_autotz = MyConfig.GetParamValueBool("modem", "enable.autotz", false);
+    if (event == "config.mounted")
+      {
+      m_autotz_enabled = enable_autotz;
+      }
+    else if (enable_autotz != m_autotz_enabled)
+      {
+      m_autotz_enabled = enable_autotz;
+      if (m_autotz_enabled)
+        {
+        if (!m_auto_tz.empty())
+          MyTime.SetAutoTimezone(m_auto_tz);
+        }
+      else
+        {
+        MyTime.SetAutoTimezone("");
+        }
+      }
+    if (m_nmea)
+      {
+      m_nmea->m_gpstime_enabled = MyConfig.GetParamValueBool("modem", "enable.gpstime", false);
+      }
+
     bool enable_gps = MyConfig.GetParamValueBool("modem", "enable.gps", false);
     bool gps_reactawake = MyConfig.GetParamValueBool("modem", "gps.parkreactawake", false);
     int gps_parkpause = MyConfig.GetParamValueInt("modem", "gps.parkpause", 0);
@@ -1904,7 +2068,7 @@ void modem::IncomingMuxData(GsmMuxChannel* channel)
     {
     if (m_state1 == NetMode)
       {
-      uint8_t buf[32];
+      uint8_t buf[256];
       size_t n;
       while ((m_ppp != NULL)&&(n = channel->m_buffer.Pop(sizeof(buf),buf)) > 0)
         {
@@ -2352,6 +2516,42 @@ void cellular_drivers(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int a
     }
   }
 
+void modem::SetAutoTimezone(int quarters)
+  {
+  if (quarters < -48 || quarters > 56)
+    {
+    ESP_LOGW(TAG, "Invalid timezone offset quarters: %d", quarters);
+    return;
+    }
+
+  int total_mins = quarters * 15;
+  char buf[32];
+  if (total_mins == 0)
+    {
+    snprintf(buf, sizeof(buf), "UTC");
+    }
+  else
+    {
+    // POSIX TZ specifies offset to ADD to local time to get UTC.
+    // Hence, east of GMT (total_mins > 0) has a negative sign in POSIX!
+    // Note: Do NOT use '<>' angle brackets because newlib in ESP-IDF 3.3.x does not support them!
+    char posix_sign = (total_mins > 0) ? '-' : '+';
+    int abs_mins = abs(total_mins);
+    int hours = abs_mins / 60;
+    int mins = abs_mins % 60;
+    if (mins != 0)
+      snprintf(buf, sizeof(buf), "UTC%c%d:%02d", posix_sign, hours, mins);
+    else
+      snprintf(buf, sizeof(buf), "UTC%c%d", posix_sign, hours);
+    }
+
+  m_auto_tz = buf;
+  if (m_autotz_enabled)
+    {
+    MyTime.SetAutoTimezone(m_auto_tz);
+    }
+  }
+
 ////////////////////////////////////////////////////////////////////////////////
 // Development assistance functions
 
@@ -2420,4 +2620,6 @@ CellularModemInit::CellularModemInit()
   //   'enable.net': Is NET enabled? yes/no (default: yes)
   //   'enable.gps': Is GPS enabled? yes/no (default: no)
   //   'enable.gpstime': use GPS time as system time? yes/no (default: no)
+  //   'enable.gsmtime': use GSM time as system time? yes/no (default: no)
+  //   'enable.autotz': automatically set timezone from cellular network (NITZ)? yes/no (default: no)
   }

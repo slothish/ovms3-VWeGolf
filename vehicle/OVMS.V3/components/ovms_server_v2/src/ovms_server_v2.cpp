@@ -181,6 +181,17 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
   {
   switch (ev)
     {
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+    case MG_EV_POLL:
+      {
+      if (MyOvmsServerV2)
+        {
+        // Check for completed async Javascript jobs:
+        MyOvmsServerV2->CheckDuktapeJobsCompleted();
+        }
+      }
+      break;
+#endif
     case MG_EV_CONNECT:
       {
       int *success = (int*)p;
@@ -211,23 +222,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
       ESP_LOGD(TAG, "OvmsServerV2MongooseCallback(MG_EV_CLOSE)");
       if (MyOvmsServerV2)
         {
-        // The only case of a scheduled disconnect is by "server v2 stop", in which case MyOvmsServerV2 is
-        // alread NULL, so this can only be an unexpected connection drop; check cause:
-        if (MyOvmsServerV2->m_state == OvmsServerV2::Authenticating)
-          {
-          // Auth issue, user needs to fix config, suspend reconnect to avoid IP blocking:
-          MyOvmsServerV2->SetStatus("Authentication error (wrong ID/password)", true, OvmsServerV2::Disconnected);
-          MyOvmsServerV2->Reconnect(-1);
-          MyNotify.NotifyString("alert", "server.v2.auth.failure",
-            "Incorrect server V2 login credentials\n"
-            "V2 server connection suspended, verify configuration");
-          }
-        else if (MyOvmsServerV2->m_state != OvmsServerV2::WaitReconnect)
-          {
-          // Unscheduled connection drop from any other state, not already waiting to reconnect:
-          MyOvmsServerV2->SetStatus("Connection lost, reconnecting", true, OvmsServerV2::WaitReconnect);
-          MyOvmsServerV2->Reconnect(10);
-          }
+        MyOvmsServerV2->HandleClose(nc);
         }
       break;
     case MG_EV_RECV:
@@ -245,7 +240,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
 
 void OvmsServerV2::ProcessServerMsg()
   {
-  m_lastrx_time = monotonictime;
+  NoteReceive();
   std::string line = m_buffer->ReadLine();
 
   if (line.compare(0,7,"MP-S 0 ") == 0)
@@ -327,6 +322,7 @@ void OvmsServerV2::ProcessServerMsg()
     m_pending_notify_data_last = 0;
     m_pending_notify_data_retransmit = 0;
     m_connretry = 0;
+    m_auth_errcnt = 0;
     m_ping_ticker = 0;
 
     StandardMetrics.ms_s_v2_connected->SetValue(true);
@@ -533,7 +529,7 @@ void OvmsServerV2::ProcessCommand(const char* payload)
       MyNotify.NotifyCommand("info","charge.stopped","stat");
       *buffer << "MP-0 c6,0";
       break;
-    case 7: // Execute command
+    case 7: // Execute shell command, parameter <cmd> → sync result <output>
       {
       BufferedShell* bs = new BufferedShell(false, COMMAND_RESULT_NORMAL);
       bs->SetSecure(true); // this is an authorized channel
@@ -543,6 +539,55 @@ void OvmsServerV2::ProcessCommand(const char* payload)
       delete bs;
       *buffer << "MP-0 c7,0,";
       *buffer << mp_encode(val, m_legacy_field_enc);
+      break;
+      }
+    case 8: // Execute javascript command, parameters <id>,<cmd> → async result <id>,<output>
+      {
+      // Parse & check parameters:
+      char *id0 = sep ? sep+1 : NULL;
+      if (!id0 || !*id0)
+        {
+        *buffer << "MP-0 c8,1," << id0 << ",Missing ID";
+        break;
+        }
+      char *cmd0 = index(id0, ',');
+      if (!cmd0 || !*cmd0)
+        {
+        *buffer << "MP-0 c8,1," << id0 << ",Missing command";
+        break;
+        }
+      std::string id(id0, cmd0-id0);
+      std::string cmd(++cmd0);
+      
+      #ifndef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+        *buffer << "MP-0 c8,1," << id << ",No JavaScript support in firmware";
+      #else
+        if (!MyDuktape.DukTapeAvailable())
+          {
+          *buffer << "MP-0 c8,1," << id << ",JavaScript engine not started";
+          }
+        else
+          {
+          // Prepare async Javascript execution:
+          auto job = new DuktapeEvalJob(cmd, id);
+          if (!job)
+            {
+            *buffer << "MP-0 c8,1," << id << ",Out of memory";
+            }
+          else if (!job->Dispatch(pdMS_TO_TICKS(50)))
+            {
+            *buffer << "MP-0 c8,1," << id << ",JavaScript queue overflow";
+            delete job;
+            }
+          else
+            {
+            // The command has been queued for execution by the Duktape task,
+            // MG_EV_POLL → CheckDuktapeJobsCompleted() handles sending the result
+            ESP_LOGD(TAG, "DuktapeEvalJob ID '%s' command '%s' queued", id.c_str(), cmd.c_str());
+            m_duktape_jobs.push_back(job);
+            }
+          }
+      #endif
       break;
       }
     case 10: // Set Charge Mode
@@ -760,9 +805,44 @@ void OvmsServerV2::ProcessCommand(const char* payload)
       break;
     }
 
-  Transmit(buffer->str().c_str());
+  if (buffer->tellp() > 0)
+    Transmit(buffer->str().c_str());
   delete buffer;
   }
+
+
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
+void OvmsServerV2::CheckDuktapeJobsCompleted()
+  {
+  auto it = m_duktape_jobs.begin();
+  while (it != m_duktape_jobs.end())
+    {
+    DuktapeEvalJob *job = *it;
+    if (job->CheckComplete())
+      {
+      std::string id = job->GetID();
+      ESP_LOGD(TAG, "DuktapeEvalJob ID '%s' complete", id.c_str());
+      // send response:
+      std::string msg = "MP-0 c8,0,";
+      msg += id;
+      msg += ",";
+      msg += mp_encode(job->GetOutput(), m_legacy_field_enc);
+      Transmit(msg);
+      // done:
+      delete job;
+      it = m_duktape_jobs.erase(it);
+      }
+    else
+      {
+      //ESP_LOGV(TAG, "DuktapeEvalJob ID '%s' waiting", job->GetID().c_str());
+      ++it;
+      }
+    }
+  }
+
+#endif // CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
 
 bool OvmsServerV2::Transmit(const std::string& message, TickType_t timeout /*=portMAX_DELAY*/)
   {
@@ -832,6 +912,19 @@ void OvmsServerV2::SetStatus(const char* status, bool fault, State newstate)
   if (newstate != Undefined && newstate != m_state)
     {
     m_state = newstate;
+    if (m_state == OvmsServerV2::Connected)
+      {
+      m_connected_since = monotonictime;
+      m_last_rx = m_connected_since;
+      m_probe_sent = false;
+      }
+    else
+      {
+      m_connected_since = 0;
+      if (m_state == OvmsServerV2::WaitNetwork)
+        m_last_rx = 0;
+      m_probe_sent = false;
+      }
     switch (m_state)
       {
       case OvmsServerV2::WaitNetwork:
@@ -930,6 +1023,9 @@ void OvmsServerV2::Connect()
     m_connretry = 60; // Try again in 60 seconds...
     return;
     }
+
+  if (m_last_rx == 0) m_last_rx = monotonictime;
+  m_connretry = m_updatetime_probe; // Timeout for the connection attempt
   return;
   }
 
@@ -943,6 +1039,8 @@ void OvmsServerV2::Disconnect()
     }
   m_buffer->EmptyAll();
   m_connretry = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   StandardMetrics.ms_s_v2_connected->SetValue(false);
   StandardMetrics.ms_s_v2_peers->SetValue(0);
   }
@@ -957,8 +1055,19 @@ void OvmsServerV2::Reconnect(int connretry)
     }
   m_buffer->EmptyAll();
   m_connretry = connretry;
+  if (connretry < 0)
+    m_last_rx = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   StandardMetrics.ms_s_v2_connected->SetValue(false);
   StandardMetrics.ms_s_v2_peers->SetValue(0);
+  }
+
+void OvmsServerV2::NoteReceive()
+  {
+  m_last_rx = monotonictime;
+  m_connretry = 0;
+  m_probe_sent = false;
   }
 
 size_t OvmsServerV2::IncomingData(uint8_t* data, size_t len)
@@ -1009,6 +1118,40 @@ void OvmsServerV2::SendLogin(struct mg_connection *nc)
 
   mg_send(nc, hello, strlen(hello));
   m_connretry = 60; // Give the server 60 seconds to respond
+  }
+
+void OvmsServerV2::HandleClose(struct mg_connection *nc)
+  {
+  // The only case of a scheduled disconnect is by "server v2 stop", in which case MyOvmsServerV2 is
+  // alread NULL, so this can only be an unexpected connection drop; check cause:
+  if (m_state == OvmsServerV2::Authenticating)
+    {
+    // A disconnect during the Authenticating phase may be caused by either an auth issue (server closes
+    // connection), or by losing the connection due to some network issue.
+    // Allow for three consecutive failing attempts (with growing retry intervals), then stop & alert
+    // to avoid IP blocking:
+    if (m_auth_errcnt < 3)
+      {
+      SetStatus("Authentication error (wrong ID/password), retrying", true, OvmsServerV2::Disconnected);
+      ++m_auth_errcnt;
+      Reconnect(m_auth_errcnt * 60);
+      }
+    else
+      {
+      // final:
+      SetStatus("Authentication error (wrong ID/password), fix & restart", true, OvmsServerV2::Disconnected);
+      Reconnect(-1);
+      MyNotify.NotifyString("alert", "server.v2.auth.failure",
+        "Incorrect server V2 login credentials\n"
+        "V2 server connection suspended, verify configuration");
+      }
+    }
+  else if (m_state != OvmsServerV2::WaitReconnect)
+    {
+    // Unscheduled connection drop from any other state, not already waiting to reconnect:
+    SetStatus("Connection lost, reconnecting", true, OvmsServerV2::WaitReconnect);
+    Reconnect(10);
+    }
   }
 
 void OvmsServerV2::TransmitMsgStat(bool always)
@@ -1533,7 +1676,8 @@ void OvmsServerV2::TransmitMsgFirmware(bool always)
     StandardMetrics.ms_v_env_service_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_env_service_time->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_m_hardware->IsModifiedAndClear(MyOvmsServerV2Modifier) |
-    StandardMetrics.ms_m_net_mdm_mode->IsModifiedAndClear(MyOvmsServerV2Modifier);
+    StandardMetrics.ms_m_net_mdm_mode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_m_net_type->IsModifiedAndClear(MyOvmsServerV2Modifier);
 
   // Quick exit if nothing modified
   if ((!always)&&(!modified)) return;
@@ -1562,6 +1706,8 @@ void OvmsServerV2::TransmitMsgFirmware(bool always)
     << mp_encode(StandardMetrics.ms_m_hardware->AsString(""))
     << ","
     << mp_encode(StandardMetrics.ms_m_net_mdm_mode->AsString(""))
+    << ","
+    << mp_encode(StandardMetrics.ms_m_net_type->AsString(""))
     ;
 
   Transmit(buffer.str().c_str());
@@ -2005,10 +2151,10 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   if (strcmp(type->m_name,"info")==0)
     {
     // Info notifications
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_info = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
@@ -2021,10 +2167,10 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   else if (strcmp(type->m_name,"error")==0)
     {
     // Error notification
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_error = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
@@ -2037,10 +2183,10 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   else if (strcmp(type->m_name,"alert")==0)
     {
     // Alert notifications
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_alert = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
@@ -2065,7 +2211,17 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
  */
 void OvmsServerV2::EventListener(std::string event, void* data)
   {
-  if (event == "system.modem.received.ussd")
+  if (event == "ota.flash.starting")
+    {
+    m_ota_paused = true;
+    }
+  else if (event == "ota.flash.done" || event == "ota.flash.abort")
+    {
+    m_ota_paused = false;
+    m_last_rx = monotonictime;
+    m_probe_sent = false;
+    }
+  else if (event == "system.modem.received.ussd")
     {
     // forward USSD response to server:
     std::string buf = "MP-0 c41,0,";
@@ -2094,6 +2250,9 @@ void OvmsServerV2::ConfigChanged(OvmsConfigParam* param)
   m_streaming = MyConfig.GetParamValueInt("vehicle", "stream", 0);
   m_updatetime_connected = MyConfig.GetParamValueInt("server.v2", "updatetime.connected", 60);
   m_updatetime_idle = MyConfig.GetParamValueInt("server.v2", "updatetime.idle", 600);
+  m_updatetime_probe = MyConfig.GetParamValueInt("server.v2", "updatetime.probe", 60);
+  if (m_updatetime_probe < 10) m_updatetime_probe = 10;
+  m_liveness_enabled = MyConfig.GetParamValueBool("server.v2", "liveness.enabled", false);
   m_legacy_field_enc = MyConfig.GetParamValueBool("server.v2", "workaround.legacy_field_enc", false);
 
   if (!param) return;
@@ -2129,6 +2288,7 @@ void OvmsServerV2::ConfigChanged(OvmsConfigParam* param)
     {
     Reconnect(2);
     SetStatus("Server/credentials changed, reconnecting...", false, WaitReconnect);
+    m_auth_errcnt = 0;
     }
   }
 
@@ -2173,6 +2333,70 @@ void OvmsServerV2::NetmanStop(std::string event, void* data)
     }
   }
 
+void OvmsServerV2::LivenessCheck()
+  {
+  if (m_ota_paused || !MyNetManager.m_connected_any || m_connretry < 0)
+    return;
+
+  const bool connected = (m_mgconn != NULL && StandardMetrics.ms_s_v2_connected->AsBool());
+  const int64_t now = monotonictime;
+  if (m_last_rx == 0)
+    {
+    if (connected)
+      m_last_rx = now;
+    return;
+    }
+
+  const int64_t silence = now - m_last_rx;
+
+  // check for issue #241 condition:
+  int rxtimeout = MyConfig.GetParamValueInt("server.v2", "timeout.rx", 960);
+  if (rxtimeout != 0)
+    {
+    if (rxtimeout < 120) rxtimeout = 120;
+    if (!m_liveness_enabled && connected && ++m_ping_ticker >= rxtimeout - 60)
+      {
+      // send ping; don't block the events task if the Mongoose task is busy
+      // (e.g. executing a long server command), retry on the next tick:
+      if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
+        m_ping_ticker = 0;
+      }
+    else if ((m_liveness_enabled || connected) && silence >= rxtimeout)
+      {
+      ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
+      SetStatus("Restarting network", false, WaitNetwork);
+      Disconnect();
+      MyNetManager.RestartNetwork();
+      return;
+      }
+    }
+
+  if (!m_liveness_enabled || !connected)
+    return;
+
+  if (silence < m_updatetime_probe)
+    {
+    m_probe_sent = false;
+    return;
+    }
+
+  if (!m_probe_sent)
+    {
+    ESP_LOGV(TAG, "No inbound V2 traffic for %llds, sending ping", (long long)silence);
+    if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
+      m_probe_sent = true;
+    return;
+    }
+
+  if (silence >= (m_updatetime_probe + 30))
+    {
+    ESP_LOGE(TAG, "OVMS V2 liveness timeout after %llds with no inbound traffic, reconnecting",
+             (long long)silence);
+    Reconnect(30);
+    SetStatus("Liveness timeout, reconnecting", true, WaitReconnect);
+    }
+  }
+
 void OvmsServerV2::Ticker1(std::string event, void* data)
   {
   if (m_connretry > 0)
@@ -2194,30 +2418,14 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
     SetStatus("Server is ready to start", false, WaitNetwork);
     }
 
+  LivenessCheck();
+
   if (StandardMetrics.ms_s_v2_connected->AsBool())
     {
-    uint32_t now = monotonictime;
+    if (m_ota_paused)
+      return;
 
-    // check for issue #241 condition:
-    int rxtimeout = MyConfig.GetParamValueInt("server.v2", "timeout.rx", 960);
-    if (rxtimeout != 0)
-      {
-      if (rxtimeout < 120) rxtimeout = 120;
-      if (++m_ping_ticker >= rxtimeout - 60)
-        {
-        // send ping:
-        Transmit("MP-0 A");
-        m_ping_ticker = 0;
-        }
-      else if (now >= m_lastrx_time + rxtimeout)
-        {
-        ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
-        SetStatus("Restarting network", false, WaitNetwork);
-        Disconnect();
-        MyNetManager.RestartNetwork();
-        return;
-        }
-      }
+    uint32_t now = monotonictime;
 
     // Periodic transmission of metrics
     bool caron = StandardMetrics.ms_v_env_on->AsBool();
@@ -2296,6 +2504,10 @@ OvmsServerV2::OvmsServerV2(const char* name)
     }
 
   m_buffer = new OvmsBuffer(1024);
+  m_state = Undefined;
+  m_last_rx = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   SetStatus("Server has been started", false, WaitNetwork);
   m_now_stat = false;
   m_now_gen = false;
@@ -2308,11 +2520,14 @@ OvmsServerV2::OvmsServerV2(const char* name)
   m_streaming = 0;
   m_updatetime_idle = 600;
   m_updatetime_connected = 60;
+  m_updatetime_probe = 60;
   m_legacy_field_enc = false;
+  m_liveness_enabled = false;
   m_lasttx = 0;
   m_lasttx_stream = 0;
   m_peers = 0;
   m_connretry = 0;
+  m_auth_errcnt = 0;
   m_mgconn = NULL;
 
   m_pending_notify_info = false;
@@ -2321,6 +2536,7 @@ OvmsServerV2::OvmsServerV2(const char* name)
   m_pending_notify_data = false;
   m_pending_notify_data_last = 0;
   m_pending_notify_data_retransmit = 0;
+  m_ota_paused = false;
 
   if (MyConfig.GetParamValue("vehicle", "units.distance").compare("M") == 0)
     m_units_distance = Miles;
@@ -2357,6 +2573,9 @@ OvmsServerV2::OvmsServerV2(const char* name)
   MyEvents.RegisterEvent(TAG,"config.mounted", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"location.alert.flatbed.moved", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"location.alert.valet.bounds", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.starting", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.done", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.abort", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
 
   // read config:
   ConfigChanged(NULL);
@@ -2379,6 +2598,15 @@ OvmsServerV2::~OvmsServerV2()
     delete m_buffer;
     m_buffer = NULL;
     }
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+  while (!m_duktape_jobs.empty())
+    {
+    // delete back to front to minimize potential completion waits
+    auto job = m_duktape_jobs.back();
+    m_duktape_jobs.pop_back();
+    delete job;
+    }
+#endif
   MyEvents.SignalEvent("server.v2.stopped", NULL);
   }
 
@@ -2464,6 +2692,16 @@ void ovmsv2_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         break;
       }
     writer->printf("       %s\n",MyOvmsServerV2->m_status.c_str());
+    if (MyOvmsServerV2->m_connected_since > 0)
+      {
+      writer->printf("       Connected since: %llds ago\n",
+                     (long long)(monotonictime - MyOvmsServerV2->m_connected_since));
+      }
+    if (MyOvmsServerV2->m_last_rx > 0)
+      {
+      writer->printf("       Last RX: %llds ago\n",
+                     (long long)(monotonictime - MyOvmsServerV2->m_last_rx));
+      }
     }
   }
 

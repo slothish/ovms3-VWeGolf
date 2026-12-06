@@ -40,6 +40,7 @@ static const char *TAG = "esp32wifi";
 #include "ovms.h"
 #include "ovms_config.h"
 #include "ovms_peripherals.h"
+#include "ovms_netmanager.h"
 #include "ovms_events.h"
 #include "metrics_standard.h"
 #include "ovms_notify.h"
@@ -116,12 +117,14 @@ void wifi_mode_client(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int a
     return;
     }
 
-  std::string password = MyConfig.GetParamValue("wifi.ssid", argv[0]);
-  if (password.empty())
+  if (!MyConfig.IsDefined("wifi.ssid", argv[0]))
     {
-    writer->puts("Error: SSID password must be defined in config wifi.ssid");
+    writer->puts("Error: SSID must be defined in config wifi.ssid (use '-' as password for open networks)");
     return;
     }
+  std::string password = MyConfig.GetParamValue("wifi.ssid", argv[0]);
+  if (password == "-" || password == "OPEN")
+    password = "";
 
   if (argc == 1)
     {
@@ -224,12 +227,14 @@ void wifi_mode_apclient(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int
   if (argc >= 2 && argv[1][0])
     {
     stassid = argv[1];
-    stapassword = MyConfig.GetParamValue("wifi.ssid", argv[1]);
-    if (stapassword.empty())
+    if (!MyConfig.IsDefined("wifi.ssid", argv[1]))
       {
-      writer->puts("Error: SSID password must be defined in config wifi.ssid");
+      writer->puts("Error: SSID must be defined in config wifi.ssid (use '-' as password for open networks)");
       return;
       }
+    stapassword = MyConfig.GetParamValue("wifi.ssid", argv[1]);
+    if (stapassword == "-" || stapassword == "OPEN")
+      stapassword = "";
     }
 
   if (argc >= 3)
@@ -497,11 +502,17 @@ void esp32wifi::AutoInit()
       }
     else
       {
-      stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
-      if (stapassword.empty())
-        ESP_LOGE(TAG, "AutoInit: no password set for SSID %s, mode inhibited", stassid.c_str());
+      if (!MyConfig.IsDefined("wifi.ssid", stassid))
+        {
+        ESP_LOGE(TAG, "AutoInit: SSID %s not defined in wifi.ssid, mode inhibited", stassid.c_str());
+        }
       else
+        {
+        stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
+        if (stapassword == "-" || stapassword == "OPEN")
+          stapassword = "";
         StartClientMode(stassid, stapassword);
+        }
       }
     }
   else if (mode == "apclient")
@@ -525,10 +536,15 @@ void esp32wifi::AutoInit()
     stassid = MyConfig.GetParamValue("auto", "wifi.ssid.client");
     if (!stassid.empty())
       {
-      stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
-      if (stapassword.empty())
+      if (!MyConfig.IsDefined("wifi.ssid", stassid))
         {
-        ESP_LOGE(TAG, "AutoInit: Wifi client password must be specified for SSID %s", stassid.c_str());
+        ESP_LOGE(TAG, "AutoInit: Wifi client SSID %s not defined in wifi.ssid", stassid.c_str());
+        }
+      else
+        {
+        stapassword = MyConfig.GetParamValue("wifi.ssid", stassid);
+        if (stapassword == "-" || stapassword == "OPEN")
+          stapassword = "";
         }
       }
 
@@ -637,6 +653,7 @@ void esp32wifi::StartClientMode(std::string ssid, std::string password, uint8_t*
   esp_wifi_scan_stop();
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+  SetSTAWifiMAC(m_sta_ssid);
   memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
   strcpy((char*)m_wifi_sta_cfg.sta.ssid, m_sta_ssid.c_str());
   strcpy((char*)m_wifi_sta_cfg.sta.password, m_sta_password.c_str());
@@ -745,6 +762,7 @@ void esp32wifi::StartAccessPointClientMode(std::string apssid, std::string appas
 
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
   SetAPWifiBW();
+  SetSTAWifiMAC(m_sta_ssid);
 
   memset(&m_wifi_ap_cfg,0,sizeof(m_wifi_ap_cfg));
   m_wifi_ap_cfg.ap.ssid_len = 0;
@@ -771,7 +789,7 @@ void esp32wifi::StartAccessPointClientMode(std::string apssid, std::string appas
   // connection started in EventWifiStaState()
   }
 
-void esp32wifi::Reconnect(OvmsWriter* writer)
+void esp32wifi::Reconnect(OvmsWriter* writer, int delay_secs /*=1*/)
   {
   if (m_mode != ESP32WIFI_MODE_CLIENT && m_mode != ESP32WIFI_MODE_APCLIENT)
     {
@@ -786,12 +804,12 @@ void esp32wifi::Reconnect(OvmsWriter* writer)
     writer->puts("Starting Wifi client reconnect.");
   else
     ESP_LOGI(TAG, "Reconnect: starting Wifi client reconnect");
+  // schedule the reconnect via EventTimer1():
+  m_sta_reconnect = monotonictime + (delay_secs > 0 ? delay_secs : 1);
   if (!m_sta_connected)
     {
     // not connected, but a connect attempt may be running (potentially stuck), stop it:
     esp_wifi_disconnect();
-    // schedule the reconnect via EventTimer1():
-    m_sta_reconnect = monotonictime + 1;
     }
   else
     {
@@ -857,6 +875,8 @@ void esp32wifi::AP2ClientSwitch() {
     ESP_LOGI(TAG, "WiFi AP2Client switch initiated");
     std::string wifi_ssid_client = MyConfig.GetParamValue("auto", "wifi.ssid.client", "");
     std::string wifi_pass_client = MyConfig.GetParamValue("wifi.ssid", wifi_ssid_client);
+    if (wifi_pass_client == "-" || wifi_pass_client == "OPEN")
+      wifi_pass_client = "";
     vTaskDelay(pdMS_TO_TICKS(500)); // wifi task cleanup time
     StartClientMode(wifi_ssid_client, wifi_pass_client);
     }
@@ -1085,7 +1105,10 @@ void esp32wifi::UpdateNetMetrics()
   if (m_sta_connected && esp_wifi_sta_get_ap_info(&m_sta_ap_info) == ESP_OK)
     {
     int newrssi = m_sta_ap_info.rssi * 10;
-    m_sta_rssi = (m_sta_rssi * 3 + newrssi) / 4;
+    if (m_sta_rssi <= -1270)
+      m_sta_rssi = newrssi;
+    else
+      m_sta_rssi = (m_sta_rssi * 3 + newrssi) / 4;
     }
   else
     {
@@ -1126,9 +1149,19 @@ void esp32wifi::EventWifiGotIp(std::string event, void* data)
 
 bool esp32wifi::WifiHasIp()
   {
-  char numstr[150];
-  sprintf(numstr, IPSTR, IP2STR(&m_ip_info_sta.ip));
-  return strcmp(numstr, "0.0.0.0") == 1;
+  if (!m_poweredup || !m_sta_connected || (m_mode != ESP32WIFI_MODE_CLIENT && m_mode != ESP32WIFI_MODE_APCLIENT))
+    return false;
+#if ESP_IDF_VERSION_MAJOR >= 4
+  esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"), &m_ip_info_sta);
+#else
+  tcpip_adapter_get_ip_info(TCPIP_ADAPTER_IF_STA, &m_ip_info_sta);
+#endif
+  return (m_ip_info_sta.ip.addr != 0);
+  }
+
+bool esp32wifi::IsWifiOnline()
+  {
+  return MyNetManager.IsWifiOnline();
   }
 
 void esp32wifi::EventWifiLostIp(std::string event, void* data)
@@ -1410,12 +1443,26 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
         k+1, (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
       if (ap_connect >= 0)
         continue;
+      if (MyNetManager.IsWifiBadReconnectEnabled() && list[k].rssi <= m_bad_dbm)
+        {
+        ESP_LOGD(TAG, "ScanDone: skipping ssid='%s' bssid='" MACSTR "' rssi=%d <= bad threshold %.1f",
+          (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, m_bad_dbm);
+        continue;
+        }
       if (m_sta_ssid.empty())
         {
         // scanning mode:
-        password = MyConfig.GetParamValue("wifi.ssid", (const char*)list[k].ssid);
-        if (!password.empty())
-          ap_connect = k;
+        std::string scan_ssid((const char*)list[k].ssid);
+        if (!endsWith(scan_ssid, ".ovms.staticip") &&
+            !endsWith(scan_ssid, ".ovms.mac") &&
+            MyConfig.IsDefined("wifi.ssid", scan_ssid))
+          {
+          password = MyConfig.GetParamValue("wifi.ssid", scan_ssid);
+          if (password == "-" || password == "OPEN")
+            password = "";
+          if (!password.empty() || list[k].authmode == WIFI_AUTH_OPEN)
+            ap_connect = k;
+          }
         }
       else
         {
@@ -1445,6 +1492,8 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
           ssid = m_sta_ssid; // assume configured SSID on a hidden entry
         ESP_LOGI(TAG, "ScanDone: connect to ssid='%s' bssid='" MACSTR "' chan=%d rssi=%d",
           ssid.c_str(), MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
+
+        SetSTAWifiMAC(ssid);
 
         memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
         strcpy((char*)m_wifi_sta_cfg.sta.ssid, ssid.c_str());
@@ -1506,10 +1555,12 @@ void esp32wifi::OutputStatus(int verbosity, OvmsWriter* writer)
 
   if (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_APCLIENT)
     {
-    writer->printf("\nSTA SSID: %s (%.1f dBm) [%s]\n  MAC: " MACSTR "\n  IP: " IPSTR "/" IPSTR "\n  GW: " IPSTR "\n  AP: " MACSTR "\n",
+    writer->printf("\nSTA SSID: %s (%.1f dBm) [%s]\n  MAC: " MACSTR "\n  IP: " IPSTR "/" IPSTR "\n  GW: " IPSTR "\n  AP: " MACSTR "\n  Online: %s (V2/V3 check: %s)\n",
       m_wifi_sta_cfg.sta.ssid, (float)m_sta_rssi/10, (m_sta_ssid.empty()) ? "scanning" : "fixed", MAC2STR(m_mac_sta),
       IP2STR(&m_ip_info_sta.ip), IP2STR(&m_ip_info_sta.netmask), IP2STR(&m_ip_info_sta.gw),
-      MAC2STR(m_sta_ap_info.bssid));
+      MAC2STR(m_sta_ap_info.bssid),
+      MyNetManager.IsWifiOnline() ? "yes" : "no",
+      MyNetManager.IsV2V3ConnCheckEnabled() ? "enabled" : "disabled");
     }
 
   if (m_mode == ESP32WIFI_MODE_AP || m_mode == ESP32WIFI_MODE_APCLIENT)
@@ -1564,6 +1615,12 @@ void esp32wifi::ConfigChanged(std::string event, void* data)
     // Network config has been changed, apply:
     m_good_dbm = MyConfig.GetParamValueFloat("network", "wifi.sq.good", -87);
     m_bad_dbm = MyConfig.GetParamValueFloat("network", "wifi.sq.bad", -89);
+    if (m_good_dbm < m_bad_dbm)
+      {
+      float x = m_good_dbm;
+      m_good_dbm = m_bad_dbm;
+      m_bad_dbm = x;
+      }
     m_ap2client_timeout  = MyConfig.GetParamValueInt("network", "wifi.ap2client.timeout", 30) * 60;        //!< Wifi Mode APClient to client timeout in minutes to seconds for ticker1
     m_ap2client_enabled  = MyConfig.GetParamValueInt("network", "wifi.ap2client.enable", false);           //!< Wifi Mode APClient to client enable/disable    
     m_ap2client_active = m_ap2client_enabled;                                                              // Mirror enabled to active
@@ -1688,4 +1745,56 @@ void esp32wifi::SetAPWifiBW()
       return;
       }
     }
+  }
+
+void esp32wifi::SetSTAWifiMAC(std::string ssid)
+  {
+  uint8_t target_mac[6];
+  esp_read_mac(target_mac, ESP_MAC_WIFI_STA);
+
+  std::string mac_str;
+  if (!ssid.empty())
+    mac_str = MyConfig.GetParamValue("wifi.ssid", ssid + ".ovms.mac");
+
+  if (!mac_str.empty())
+    {
+    uint8_t custom_mac[6];
+    char tail = 0;
+    int parsed = sscanf(mac_str.c_str(), "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx%c",
+      &custom_mac[0], &custom_mac[1], &custom_mac[2],
+      &custom_mac[3], &custom_mac[4], &custom_mac[5], &tail);
+
+    if (parsed != 6)
+      {
+      ESP_LOGE(TAG, "SetSTAWifiMAC: invalid MAC format '%s' (expected xx:xx:xx:xx:xx:xx), using hardware MAC", mac_str.c_str());
+      }
+    else if (custom_mac[0] & 0x01)
+      {
+      ESP_LOGE(TAG, "SetSTAWifiMAC: invalid MAC '%s' (bit 0 of first byte must be 0 / unicast), using hardware MAC", mac_str.c_str());
+      }
+    else
+      {
+      memcpy(target_mac, custom_mac, 6);
+      }
+    }
+
+  uint8_t current_mac[6];
+  if (esp_wifi_get_mac(WIFI_IF_STA, current_mac) == ESP_OK &&
+      memcmp(current_mac, target_mac, 6) == 0)
+    {
+    memcpy(m_mac_sta, current_mac, 6);
+    return;
+    }
+
+  esp_err_t err = esp_wifi_set_mac(WIFI_IF_STA, target_mac);
+  if (err != ESP_OK)
+    {
+    ESP_LOGE(TAG, "SetSTAWifiMAC: esp_wifi_set_mac failed; error=0x%x", err);
+    }
+  else
+    {
+    ESP_LOGI(TAG, "SetSTAWifiMAC: STA MAC for SSID '%s' set to " MACSTR,
+      ssid.empty() ? "*" : ssid.c_str(), MAC2STR(target_mac));
+    }
+  esp_wifi_get_mac(WIFI_IF_STA, m_mac_sta);
   }    

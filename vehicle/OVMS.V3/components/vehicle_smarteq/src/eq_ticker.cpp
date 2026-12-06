@@ -37,13 +37,14 @@ static const char *TAG = "v-smarteq";
 
 void OvmsVehicleSmartEQ::Ticker1(uint32_t ticker) 
   {
-  // when 12V voltage is critically low, then switch to sleep mode immediately
+  // when 12V voltage is critically low, then switch to sleep mode immediately (only when parked and not charging)
   float volt   = StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f);
-  float bms12v = mt_bms_voltages->GetElemValue(6) + 0.25f;  // 12V BMS clamp 30 + 0.25V offset
-  float voltcan = mt_evc_dcdc->GetElemValue(4);             // 12V voltage can
+  bool  poll_active = (m_poll_state != POLLSTATE_OFF);
+  float bms12v = (poll_active && mt_bms_voltages && !mt_bms_voltages->IsStale()) ? (mt_bms_voltages->GetElemValue(6) + 0.25f) : volt;
+  float voltcan = (poll_active && mt_evc_dcdc && !mt_evc_dcdc->IsStale()) ? mt_evc_dcdc->GetElemValue(4) :volt;
   bool  ref12V_valid = m_ref12V > 11.0f;                    // evaluate reference once per tick
 
-  if (ref12V_valid && (
+  if (!IsChargingEQ() && !IsOnEQ() && !Is12VchargeEQ() && ref12V_valid && (
       (volt > 6.0f && m_ref12V - volt > m_alert12V) ||
       (m_can_active && bms12v > 6.0f && m_ref12V - bms12v > m_alert12V) ||
       (m_can_active && voltcan > 6.0f && m_ref12V - voltcan > m_alert12V)))
@@ -67,8 +68,8 @@ void OvmsVehicleSmartEQ::Ticker1(uint32_t ticker)
       smart12VHistory();          // log undervoltage event in history metric and send data log
       }
     }
-  else if (m_12v_alerted && ref12V_valid && 
-          volt > 6.0f && m_ref12V - volt <= m_alert12V)
+  else if (m_12v_alerted && (IsChargingEQ() || IsOnEQ() || Is12VchargeEQ() || 
+          (ref12V_valid && volt > 6.0f && m_ref12V - volt <= m_alert12V)))
     {
     if (m_12v_alerted_ticker > 0 && --m_12v_alerted_ticker == 0)
       {
@@ -146,8 +147,11 @@ void OvmsVehicleSmartEQ::Ticker10(uint32_t ticker)
   else if(!canCANbusActive() && (m_can_active || m_can_last_acc_state)) 
     {    
     // stop polling when conditions are not met and the car is in polling mode
-    smartCoolDownPolling();
-    smartOBDpolling(false);
+    if (!m_ddt4all)
+      {
+      smartCoolDownPolling();
+      smartOBDpolling(false);
+      }
     }
   // check for CAN bus error state and stop CAN access if error state is detected
   if (m_can1 &&
@@ -166,6 +170,14 @@ void OvmsVehicleSmartEQ::Ticker10(uint32_t ticker)
     }
   if (m_gps_log_enable && IsOnEQ() && !StdMetrics.ms_v_pos_latitude->IsStale() && StdMetrics.ms_v_pos_gpslock->AsBool(false))
     SendGPSLog();
+
+  if (!m_climate_restart && m_climate_restart_ticker == 0 && !IsOnHVACEQ())
+    {
+    m_climate_trickle = false;
+    m_trickle_counted = false;
+    }
+
+  CheckParkTimeTrickle(ticker);
   } // Ticker 10
 
 void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker) 
@@ -180,6 +192,8 @@ void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker)
     setTPMSValue();   // update TPMS metrics
   if(!Is12VchargeEQ() && (StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) > 0.1f))
     StdMetrics.ms_v_charge_12v_voltage->SetValue(0.0f); // reset 12V voltage when not charging to prevent desync
+  if(m_dcdc_log_enable && Is12VchargeEQ())
+    smartDCDCHistory();  // log DCDC history and send data log
 
   #if defined(CONFIG_OVMS_COMP_WIFI) || defined(CONFIG_OVMS_COMP_CELLULAR)
     if((MyOvmsServerV2 || MyOvmsServerV3) && m_reboot_time > 0)
@@ -194,6 +208,10 @@ void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker)
       {
       m_ddt4all = false;
       m_ddt4all_ticker = 0;
+      if (!canCANbusActive()) 
+        {
+        smartCANbusAccess(false);   // disable CAN write access
+        }
       ESP_LOGI(TAG, "DDT4ALL session timeout reached");
       MyNotify.NotifyString("info", "xsq.ddt4all", "DDT4ALL session timeout reached");
       }
@@ -229,8 +247,8 @@ void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker)
         // calculate new ADC factor         
         if (Is12VchargeEQ())
           {
-          ReCalcADCfactor(can12V, nullptr);  // nullptr = no Log-Output
           ESP_LOGI(TAG, "Auto ADC recalibration started (%.2fV)", can12V);
+          ReCalcADCfactor(can12V, nullptr);  // nullptr = no OvmsWriter output
           } 
         else 
           {

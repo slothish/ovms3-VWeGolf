@@ -77,16 +77,23 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
       if (MyOvmsServerV3)
         {
         // Transmit metrics classified as 'immediately' if indicated by MetricModified():
-        bool have_immediately = MyOvmsServerV3->m_have_immediately.exchange(false);
-        if (have_immediately)
+        if (!MyOvmsServerV3->m_ota_paused)
           {
-          MyOvmsServerV3->TransmitImmediateMetrics();
+          bool have_immediately = MyOvmsServerV3->m_have_immediately.exchange(false);
+          if (have_immediately)
+            {
+            MyOvmsServerV3->TransmitImmediateMetrics();
+            }
           }
         // Transmit queued events:
         if (uxQueueMessagesWaiting(MyOvmsServerV3->m_eventqueue))
           {
           MyOvmsServerV3->TransmitEvents();
           }
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+        // Check for completed async Javascript jobs:
+        MyOvmsServerV3->CheckDuktapeJobsCompleted();
+#endif
         }
       }
       break;
@@ -111,6 +118,7 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
           opts.keep_alive = MyOvmsServerV3->m_updatetime_keepalive;
           mg_set_protocol_mqtt(nc);
           mg_send_mqtt_handshake_opt(nc, MyOvmsServerV3->m_clientid.c_str(), opts);
+          MyOvmsServerV3->m_connretry = MyOvmsServerV3->m_updatetime_probe; // Timeout for the MQTT handshake
           }
         else
           {
@@ -165,10 +173,6 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
         {
         if (MyOvmsServerV3)
           {
-          const int64_t now = monotonictime;
-          MyOvmsServerV3->m_last_rx = now;
-          MyOvmsServerV3->m_connected_since = now;
-          MyOvmsServerV3->m_probe_sent = false;
           MyOvmsServerV3->m_sendall = true;
           MyOvmsServerV3->m_notify_info_pending = true;
           MyOvmsServerV3->m_notify_error_pending = true;
@@ -179,6 +183,7 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
           MyOvmsServerV3->m_notify_data_waitentry = NULL;
           StandardMetrics.ms_s_v3_connected->SetValue(true);
           MyOvmsServerV3->SetStatus("OVMS V3 MQTT login successful", false, OvmsServerV3::Connected);
+          MyOvmsServerV3->m_connretry = 0;
           MyOvmsServerV3->m_connect_jitter = -1; // reset: allow new jitter selection in next network phase
           }
         }
@@ -186,6 +191,10 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
     case MG_EV_MQTT_SUBACK:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_SUBACK)");
       ESP_LOGI(TAG, "Subscription acknowledged");
+      if (MyOvmsServerV3)
+        {
+        MyOvmsServerV3->NoteReceive();
+        }
       break;
     case MG_EV_MQTT_PUBLISH:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBLISH)");
@@ -193,10 +202,10 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
              msg->topic.p, (int) msg->payload.len, msg->payload.p);
       if (MyOvmsServerV3)
         {
-        MyOvmsServerV3->m_last_rx = monotonictime;
-        MyOvmsServerV3->m_probe_sent = false;
         MyOvmsServerV3->IncomingMsg(std::string(msg->topic.p,msg->topic.len),
                                     std::string(msg->payload.p,msg->payload.len));
+        if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
+          MyOvmsServerV3->NoteReceive();
         }
       if (msg->qos == 1)
         {
@@ -210,26 +219,39 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
     case MG_EV_MQTT_PUBACK:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBACK)");
       ESP_LOGI(TAG, "Message publishing acknowledged (msg_id: %d)", msg->message_id);
+      if (MyOvmsServerV3)
+        {
+        MyOvmsServerV3->NoteReceive();
+        }
       break;
     case MG_EV_MQTT_PUBREL:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBREL)");
+      if (MyOvmsServerV3)
+        {
+        MyOvmsServerV3->NoteReceive();
+        }
       mg_mqtt_pubcomp(nc, msg->message_id);
       break;
     case MG_EV_MQTT_PUBREC:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBREC)");
       if (MyOvmsServerV3)
         {
+        MyOvmsServerV3->NoteReceive();
         MyOvmsServerV3->IncomingPubRec(msg->message_id);
         }
       break;
     case MG_EV_MQTT_PUBCOMP:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBCOMP)");
-      break;
-    case MG_EV_RECV:
       if (MyOvmsServerV3)
         {
-        MyOvmsServerV3->m_last_rx = monotonictime;
-        MyOvmsServerV3->m_probe_sent = false;
+        MyOvmsServerV3->NoteReceive();
+        }
+      break;
+    case MG_EV_MQTT_PINGRESP:
+    case MG_EV_MQTT_UNSUBACK:
+      if (MyOvmsServerV3)
+        {
+        MyOvmsServerV3->NoteReceive();
         }
       break;
     case MG_EV_CLOSE:
@@ -256,6 +278,10 @@ OvmsServerV3::OvmsServerV3(const char* name)
     ESP_LOGI(TAG, "OVMS Server V3 registered metric modifier is #%d",MyOvmsServerV3Modifier);
     }
 
+  m_state = Undefined;
+  m_last_rx = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   SetStatus("Server has been started", false, WaitNetwork);
   m_connretry = 0;
   m_connection_counter = 0;
@@ -264,9 +290,6 @@ OvmsServerV3::OvmsServerV3(const char* name)
   m_lasttx = 0;
   m_lasttx_sendall = 0;
   m_lasttx_priority = 0;
-  m_last_rx = 0;
-  m_connected_since = 0;
-  m_probe_sent = false;
   m_peers = 0;
   m_updatetime_idle = 600;
   m_updatetime_connected = 10;
@@ -292,6 +315,7 @@ OvmsServerV3::OvmsServerV3(const char* name)
   m_connect_jitter   = -1;          // -1 = not yet chosen
   m_updatetime_priority = false;
   m_updatetime_immediately = false;
+  m_ota_paused = false;
   m_have_immediately = false;
   m_max_per_call_sendall = 100;      // max messages to send per Ticker1 call in sendall mode, default 100
   m_max_per_call_modified = 150;     // max messages to send per Ticker1 call in modified mode, default 150
@@ -339,6 +363,9 @@ OvmsServerV3::OvmsServerV3(const char* name)
   MyEvents.RegisterEvent(TAG,"vehicle.locked", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"vehicle.unlocked", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"server.v3.connected", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.starting", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.done", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.abort", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
 
   // read config:
   ConfigChanged(NULL);
@@ -355,6 +382,15 @@ OvmsServerV3::~OvmsServerV3()
   MyEvents.DeregisterEvent(TAG);
   MyNotify.ClearReader(MyOvmsServerV3Reader);
   Disconnect();
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+  while (!m_duktape_jobs.empty())
+    {
+    // delete back to front to minimize potential completion waits
+    auto job = m_duktape_jobs.back();
+    m_duktape_jobs.pop_back();
+    delete job;
+    }
+#endif
   MyEvents.SignalEvent("server.v3.stopped", NULL);
   }
 
@@ -810,6 +846,11 @@ void OvmsServerV3::IncomingMsg(std::string topic, std::string payload)
     std::string id = topic.substr(8);
     RunCommand(clientid, id, payload);
     }
+  else if (topic.compare(0,10,"jscommand/")==0)
+    {
+    std::string id = topic.substr(10);
+    RunJavascriptCommand(clientid, id, payload);
+    }
   else if (topic.compare(0,8,"request/")==0)
     {
     std::string req = topic.substr(8);
@@ -842,6 +883,7 @@ void OvmsServerV3::IncomingEvent(std::string event, void* data)
   {
   if (!m_mgconn) return;
   if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
+  if (m_ota_paused && event.compare(0, 10, "ota.flash.") != 0) return;
 
   // Queue the event for the next TransmitEvents() run (MG_EV_POLL):
   const char* msg = strdup(event.c_str());
@@ -921,6 +963,90 @@ void OvmsServerV3::RunCommand(std::string client, std::string id, std::string co
   mg_mqtt_publish(m_mgconn, topic.c_str(), NextMsgId(),
     MG_MQTT_QOS(1), val.c_str(), val.length());
   }
+
+
+void OvmsServerV3::RunJavascriptCommand(std::string client, std::string id, std::string command)
+  {
+  ESP_LOGI(TAG, "Run Javascript command: %s", command.c_str());
+  std::string error = "ERROR: ";
+
+  #ifndef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+    error += "No JavaScript support in firmware";
+  #else
+    if (!MyDuktape.DukTapeAvailable())
+      {
+      error += "JavaScript engine not started";
+      }
+    else
+      {
+      // Prepare async Javascript execution:
+      auto job = new DuktapeEvalJob(command, id, client);
+      if (!job)
+        {
+        error += "Out of memory";
+        }
+      else if (!job->Dispatch(pdMS_TO_TICKS(50)))
+        {
+        error += "Duktape queue overflow";
+        delete job;
+        }
+      else
+        {
+        // The command has been queued for execution by the Duktape task,
+        // MG_EV_POLL → CheckDuktapeJobsCompleted() handles sending the result
+        ESP_LOGD(TAG, "DuktapeEvalJob client '%s' ID '%s' command '%s' queued",
+          client.c_str(), id.c_str(), command.c_str());
+        m_duktape_jobs.push_back(job);
+        return;
+        }
+      }
+  #endif
+
+  // send error:
+  std::string topic(m_topic_prefix);
+  topic.append("client/");
+  topic.append(client);
+  topic.append("/jsresponse/");
+  topic.append(id);
+  mg_mqtt_publish(m_mgconn, topic.c_str(), NextMsgId(), MG_MQTT_QOS(1), error.c_str(), error.length());
+  }
+
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
+void OvmsServerV3::CheckDuktapeJobsCompleted()
+  {
+  auto it = m_duktape_jobs.begin();
+  while (it != m_duktape_jobs.end())
+    {
+    DuktapeEvalJob *job = *it;
+    if (job->CheckComplete())
+      {
+      std::string client = job->GetClient();
+      std::string id = job->GetID();
+      std::string output = job->GetOutput();
+      ESP_LOGD(TAG, "DuktapeEvalJob client '%s' ID '%s' complete", client.c_str(), id.c_str());
+      // send response:
+      std::string topic(m_topic_prefix);
+      topic.append("client/");
+      topic.append(client);
+      topic.append("/jsresponse/");
+      topic.append(id);
+      mg_mqtt_publish(m_mgconn, topic.c_str(), NextMsgId(), MG_MQTT_QOS(1),
+        output.c_str(), output.length());
+      // done:
+      delete job;
+      it = m_duktape_jobs.erase(it);
+      }
+    else
+      {
+      //ESP_LOGV(TAG, "DuktapeEvalJob ID '%s' waiting", job->GetID().c_str());
+      ++it;
+      }
+    }
+  }
+
+#endif // CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
 
 void OvmsServerV3::AddClient(std::string id)
   {
@@ -1021,18 +1147,13 @@ void OvmsServerV3::Connect()
   m_will_topic = std::string(m_topic_prefix);
   m_will_topic.append("metric/s/v3/connected");
 
-  m_conn_topic[0] = std::string(m_topic_prefix);
-  m_conn_topic[0].append("client/+/active");
-
-  m_conn_topic[1] = std::string(m_topic_prefix);
-  m_conn_topic[1].append("client/+/command/+");
-
-  // Request new Topics:
-  m_conn_topic[2] = std::string(m_topic_prefix);
-  m_conn_topic[2].append("client/+/request/metric");
-
-  m_conn_topic[3] = std::string(m_topic_prefix);
-  m_conn_topic[3].append("client/+/request/config");
+  m_conn_topics.clear();
+  m_conn_topics.reserve(5);
+  m_conn_topics.push_back(m_topic_prefix + "client/+/active");
+  m_conn_topics.push_back(m_topic_prefix + "client/+/command/+");
+  m_conn_topics.push_back(m_topic_prefix + "client/+/request/metric");
+  m_conn_topics.push_back(m_topic_prefix + "client/+/request/config");
+  m_conn_topics.push_back(m_topic_prefix + "client/+/jscommand/+");
 
   if (m_port.empty())
     {
@@ -1097,6 +1218,9 @@ void OvmsServerV3::Connect()
     m_connection_counter = 0;
     return;
     }
+
+  if (m_last_rx == 0) m_last_rx = monotonictime;
+  m_connretry = m_updatetime_probe; // Timeout for the connection attempt
   return;
   }
 
@@ -1118,6 +1242,13 @@ void OvmsServerV3::Disconnect()
   StandardMetrics.ms_s_v3_peers->SetValue(0);
   }
 
+void OvmsServerV3::NoteReceive()
+  {
+  m_last_rx = monotonictime;
+  m_connretry = 0;
+  m_probe_sent = false;
+  }
+
 uint16_t OvmsServerV3::NextMsgId()
   {
   // skip id 0:
@@ -1132,9 +1263,21 @@ void OvmsServerV3::SetStatus(const char* status, bool fault /*=false*/, State ne
   else
     ESP_LOGI(TAG, "Status: %s", status);
   m_status = status;
-  if (newstate != Undefined)
+  if (newstate != Undefined && newstate != m_state)
     {
     m_state = newstate;
+    if (m_state == OvmsServerV3::Connected)
+      {
+      m_connected_since = monotonictime;
+      m_last_rx = m_connected_since;
+      m_probe_sent = false;
+      }
+    else
+      {
+      m_connected_since = 0;
+      m_last_rx = 0;
+      m_probe_sent = false;
+      }
     switch (m_state)
       {
       case OvmsServerV3::WaitNetwork:
@@ -1201,7 +1344,11 @@ bool OvmsServerV3::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   if (strcmp(type->m_name,"info")==0)
     {
     // Info notifications
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return false;
+    if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused)
+      {
+      m_notify_info_pending = true;
+      return false;
+      }
     uint16_t txid = TransmitNotificationInfo(entry);
     if (!txid) m_notify_info_pending = true;
     return (txid != 0);
@@ -1209,7 +1356,11 @@ bool OvmsServerV3::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   else if (strcmp(type->m_name,"error")==0)
     {
     // Error notification
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return false;
+    if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused)
+      {
+      m_notify_error_pending = true;
+      return false;
+      }
     uint16_t txid = TransmitNotificationError(entry);
     if (!txid) m_notify_error_pending = true;
     return (txid != 0);
@@ -1217,7 +1368,11 @@ bool OvmsServerV3::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   else if (strcmp(type->m_name,"alert")==0)
     {
     // Alert notifications
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return false;
+    if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused)
+      {
+      m_notify_alert_pending = true;
+      return false;
+      }
     uint16_t txid = TransmitNotificationAlert(entry);
     if (!txid) m_notify_alert_pending = true;
     return (txid != 0);
@@ -1236,6 +1391,18 @@ bool OvmsServerV3::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
 void OvmsServerV3::EventListener(std::string event, void* data)
   {
   int64_t now = StandardMetrics.ms_m_monotonic->AsInt();
+  if (event == "ota.flash.starting")
+    {
+    m_ota_paused = true;
+    return;
+    }
+  if (event == "ota.flash.done" || event == "ota.flash.abort")
+    {
+    m_ota_paused = false;
+    m_last_rx = now;
+    m_probe_sent = false;
+    return;
+    }
   if (event == "config.changed" || event == "config.mounted")
     {
     ConfigChanged((OvmsConfigParam*) data);
@@ -1247,14 +1414,14 @@ void OvmsServerV3::EventListener(std::string event, void* data)
       event == "vehicle.locked" || event == "vehicle.unlocked" ||
       event == "app.disconnected")
     {
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
+    if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused) return;
     m_lasttx_priority = now;
     m_lasttx = now;
     TransmitModifiedMetrics();
     }
   if (event == "app.connected" || event == "server.v3.connected")
     {
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
+    if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused) return;
     
     if ( (now - m_lasttx_sendall) > 30 )
       {
@@ -1288,23 +1455,23 @@ void OvmsServerV3::ConfigChanged(OvmsConfigParam* param)
 
   if (param->GetName() == "server.v3")
     {
-    m_updatetime_connected = param->GetValueInt("updatetime.connected", m_updatetime_connected);
-    m_updatetime_idle = param->GetValueInt("updatetime.idle", m_updatetime_idle);
-    m_updatetime_on = param->GetValueInt("updatetime.on", m_updatetime_on);
-    m_updatetime_awake = param->GetValueInt("updatetime.awake", m_updatetime_awake);
-    m_updatetime_charging = param->GetValueInt("updatetime.charging", m_updatetime_charging);
-    m_updatetime_sendall = param->GetValueInt("updatetime.sendall", m_updatetime_sendall);
-    m_updatetime_keepalive = param->GetValueInt("updatetime.keepalive", m_updatetime_keepalive);
-    m_updatetime_probe = param->GetValueInt("updatetime.probe", m_updatetime_probe);
+    m_updatetime_connected = param->GetValueInt("updatetime.connected", 10);
+    m_updatetime_idle = param->GetValueInt("updatetime.idle", 600);
+    m_updatetime_on = param->GetValueInt("updatetime.on", 5);
+    m_updatetime_awake = param->GetValueInt("updatetime.awake", 60);
+    m_updatetime_charging = param->GetValueInt("updatetime.charging", 10);
+    m_updatetime_sendall = param->GetValueInt("updatetime.sendall", 1200);
+    m_updatetime_keepalive = param->GetValueInt("updatetime.keepalive", 29*60);
+    m_updatetime_probe = param->GetValueInt("updatetime.probe", 60);
     if (m_updatetime_probe < 10) m_updatetime_probe = 10;
-    m_liveness_enabled = param->GetValueBool("liveness.enabled", m_liveness_enabled);
+    m_liveness_enabled = param->GetValueBool("liveness.enabled", false);
     m_legacy_event_topic = param->GetValueBool("events.legacy_topic", true);
-    m_retain_depth_limit = param->GetValueBool("retain.depth.limit", m_retain_depth_limit);
+    m_retain_depth_limit = param->GetValueBool("retain.depth.limit", false);
     m_updatetime_priority = param->GetValueBool("updatetime.priority", false);
     m_updatetime_immediately = param->GetValueBool("updatetime.immediately", false);
-    m_max_per_call_sendall = param->GetValueInt("queue.sendall", m_max_per_call_sendall);
+    m_max_per_call_sendall = param->GetValueInt("queue.sendall", 100);
     if (m_max_per_call_sendall < 1) m_max_per_call_sendall = 1;
-    m_max_per_call_modified = param->GetValueInt("queue.modified", m_max_per_call_modified);
+    m_max_per_call_modified = param->GetValueInt("queue.modified", 150);
     if (m_max_per_call_modified < 1) m_max_per_call_modified = 1;
 
     m_metrics_filter.LoadFilters(param->GetValue("metrics.include"),
@@ -1314,9 +1481,9 @@ void OvmsServerV3::ConfigChanged(OvmsConfigParam* param)
     m_metrics_immediately.LoadFilters(param->GetValue("metrics.include.immediately"),
                                       param->GetValue("metrics.exclude.immediately"));
     // New configurable timings:
-    m_conn_stable_wait = param->GetValueInt("conn.stable_wait", m_conn_stable_wait);
+    m_conn_stable_wait = param->GetValueInt("conn.stable_wait", 10);
     if (m_conn_stable_wait < 3) m_conn_stable_wait = 3;
-    m_conn_jitter_max  = param->GetValueInt("conn.jitter.max", m_conn_jitter_max);
+    m_conn_jitter_max  = param->GetValueInt("conn.jitter.max", 5);
     if (m_conn_jitter_max < 0) m_conn_jitter_max = 0;
 
     // Check for changes that need a reconnect:
@@ -1398,7 +1565,7 @@ void OvmsServerV3::NetmanStop(std::string event, void* data)
 
 void OvmsServerV3::LivenessCheck()
   {
-  if (!m_liveness_enabled || !m_mgconn || !StandardMetrics.ms_s_v3_connected->AsBool())
+  if (!m_liveness_enabled || m_ota_paused || !m_mgconn || !StandardMetrics.ms_s_v3_connected->AsBool())
     return;
 
   int64_t now = StandardMetrics.ms_m_monotonic->AsInt();
@@ -1417,9 +1584,13 @@ void OvmsServerV3::LivenessCheck()
 
   if (!m_probe_sent)
     {
-    ESP_LOGV(TAG, "No inbound MQTT traffic for %llds, sending ping", (long long)silence);
-    mg_mqtt_ping(m_mgconn);
-    m_probe_sent = true;
+    auto mglock = MongooseLock(pdMS_TO_TICKS(1000));
+    if (mglock && m_mgconn)
+      {
+      ESP_LOGV(TAG, "No inbound MQTT traffic for %llds, sending ping", (long long)silence);
+      mg_mqtt_ping(m_mgconn);
+      m_probe_sent = true;
+      }
     return;
     }
 
@@ -1513,8 +1684,9 @@ void OvmsServerV3::Ticker1(std::string event, void* data)
 
   if (StandardMetrics.ms_s_v3_connected->AsBool())
     {
-    if (m_liveness_enabled)
-      LivenessCheck();
+    if (m_ota_paused)
+      return;
+    LivenessCheck();
     bool carawake = StandardMetrics.ms_v_env_awake->AsBool();
     bool caron = StandardMetrics.ms_v_env_on->AsBool();
     bool carcharging = StandardMetrics.ms_v_charge_inprogress->AsBool();
@@ -1533,13 +1705,13 @@ void OvmsServerV3::Ticker1(std::string event, void* data)
       {
       auto mglock = MongooseLock();
       ESP_LOGI(TAG, "Subscribe to MQTT topics");
-      struct mg_mqtt_topic_expression topics[MQTT_CONN_NTOPICS];
-      for (int k=0;k<MQTT_CONN_NTOPICS;k++)
+      struct mg_mqtt_topic_expression topics[m_conn_topics.size()];
+      for (int k=0;k<m_conn_topics.size();k++)
         {
-        topics[k].topic = m_conn_topic[k].c_str();
+        topics[k].topic = m_conn_topics[k].c_str();
         topics[k].qos = 1;
         }
-      mg_mqtt_subscribe(m_mgconn, topics, MQTT_CONN_NTOPICS, NextMsgId());
+      mg_mqtt_subscribe(m_mgconn, topics, m_conn_topics.size(), NextMsgId());
 
       ESP_LOGI(TAG, "Transmit all metrics");
       m_lasttx_sendall = now;
@@ -1681,6 +1853,7 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         writer->puts("State: undetermined");
         break;
       }
+    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     if (MyOvmsServerV3->m_connected_since > 0)
       {
       writer->printf("       Connected since: %llds ago\n",
@@ -1691,7 +1864,6 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
       writer->printf("       Last RX: %llds ago\n",
                      (long long)(monotonictime - MyOvmsServerV3->m_last_rx));
       }
-    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     }
   }
 
