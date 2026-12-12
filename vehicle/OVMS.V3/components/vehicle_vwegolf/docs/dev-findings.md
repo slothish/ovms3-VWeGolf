@@ -27,7 +27,8 @@ lives in `vwegolf.dbc`; this file records state, evidence, and open work only.
   `can2-9cda64d69-…-20260611` mix KCAN-only IDs and FCAN `0x191` under one bus
   label (merged-bus logging artefact). Use the dual-bus `all-*` captures for
   bus-presence claims.
-- Unknown: whether other gateway variants forward `0x191`. Asked on #690 (draft).
+- Unknown: whether other gateway variants forward `0x191`. Question for #690
+  drafted, not posted (2026-12-12: parked, user decision).
 
 **Replacement source, proven on the car build:** UDS poll of the BMS (ECU 8C)
 on can1 / diag CAN at the J533, req `0x7E5`, resp `0x7ED`, DIDs `0x1E3B`
