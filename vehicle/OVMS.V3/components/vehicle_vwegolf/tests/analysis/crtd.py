@@ -539,8 +539,8 @@ def in_window(t: float, windows: list[tuple[float, float]]) -> bool:
 # vwegolf.dbc is the single source of truth for frame layouts. Decoding via
 # cantools instead of hand-rolled byte arithmetic means analysis scripts and
 # regression tests can't drift from the DBC — change the DBC, every consumer
-# follows. Loaded with strict=False because ChargeManagement intentionally
-# overlaps ChargePort/ChargeType (same bits, different VAL_ tables).
+# follows. Loaded with strict=True: overlapping signals make cantools fail to
+# decode the whole message, which Capture.decode() would silently skip.
 # ---------------------------------------------------------------------------
 
 _DEFAULT_DBC = os.path.normpath(os.path.join(
@@ -557,7 +557,7 @@ def load_dbc(path: str | None = None):
     """Load a DBC via cantools. Defaults to `docs/vwegolf.dbc`.
 
     Raises `ImportError` with a hint if cantools isn't installed.
-    Uses `strict=False` to allow intentional signal overlap (see module note).
+    Raises `cantools.database.Error` if signals in the DBC overlap.
     """
     try:
         import cantools  # noqa: F401  (import for the side effect of a clean error)
@@ -567,7 +567,7 @@ def load_dbc(path: str | None = None):
             "cantools is required for DBC decode. Install in .venv: "
             "`.venv/bin/pip install cantools`"
         ) from e
-    return load_file(path or _DEFAULT_DBC, strict=False)
+    return load_file(path or _DEFAULT_DBC, strict=True)
 
 
 def _normalize_frame_id(fid) -> tuple[str, int]:

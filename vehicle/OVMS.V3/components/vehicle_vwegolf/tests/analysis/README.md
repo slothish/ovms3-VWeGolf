@@ -119,7 +119,7 @@ instead of hand-coding bit layouts in every script. The DBC is then the
 
 | Symbol | Purpose |
 |---|---|
-| `load_dbc(path=None)` | Load a DBC (defaults to `docs/vwegolf.dbc`). Loads with `strict=False` so the intentional `ChargeType`/`ChargePort` bit overlap is permitted. |
+| `load_dbc(path=None)` | Load a DBC (defaults to `docs/vwegolf.dbc`). Loads with `strict=True`: overlapping signals raise instead of silently breaking decode. |
 | `default_dbc_path()` | Absolute path of the bundled DBC, useful for scripts. |
 | `Capture.decode(dbc, frame_id, signal=None)` | Decode every matching frame. `frame_id` accepts hex string (`"0B2"`, `"0x131"`, `"1A5554A8"`) or int. Returns `[(t, value), ...]` if `signal=` is set, else `[(t, {sig: val, ...}), ...]`. Short / mal-decoded frames are silently skipped. |
 | `decode_choices=False` | Bypass DBC `VAL_` tables, return raw integers for enum signals (`GearPosition: 6` instead of `'B_mode'`). |
@@ -170,8 +170,7 @@ bit, length, scale, offset) via `pack_frame()` — the generator source
 contains no CAN bit position, bit length, scale, or offset literals, only
 frame IDs, signal names, and physical setpoints. `pack_frame()` asserts
 the signals requested for a frame occupy disjoint bit ranges, so a DBC
-overlap defect (there are two on this DBC — see below) fails loudly
-instead of silently producing a corrupt fixture.
+overlap defect fails loudly instead of silently producing a corrupt fixture.
 
 Run (needs the project `.venv` with `cantools` installed):
 
@@ -191,20 +190,13 @@ stays dependency-free (no cantools, no Python needed to run it).
 Deterministic: fixed fictional epoch base, no wall-clock or RNG input —
 re-running produces byte-identical files (`git status` shows no diff).
 
-**Known DBC signal-bit overlap**: `ChargeManagement` (0x594) — `ChargeType`
-and `ChargePort` both sit at bits 42-43 (already documented in the DBC
-`CM_ BO_ 1428` comment). Fixture uses `ChargeType` only; the generator's
-self-test proves `pack_frame()`'s disjointness assert fires if you try to
-pack both. This overlap also breaks `cantools` `Message.decode()` for the
-*whole* message (not just `Message.encode()`) — `msg.decode(bytes(8))` on
-`ChargeManagement` raises `DecodeError: unpacking failed` even when no
-overlapping signal was supplied, because `decode()` always decodes every
-signal defined on the message. `Capture.decode()` swallows this silently
-(see its docstring), so don't rely on it to validate 0x594 frames — the
-generator's own `pack_frame()` disjointness check is the validation path
-instead.
+**Signal overlap is fatal to decode**: if two signals in a message share a
+bit, `cantools` raises `DecodeError` for the *whole* message, and
+`Capture.decode()` swallows it and returns `[]`. `load_dbc()` therefore loads
+strictly and rejects such a DBC. The generator's self-test proves
+`pack_frame()`'s own disjointness assert fires, on an inline two-signal DBC.
 
-`Instruments_Range` (0x5F5) previously had the same failure mode:
+`Instruments_Range` (0x5F5) once had this failure mode:
 `RangeIdeal` (bits 0-10) and a `ClimaIdle` signal (bits 8-15) double-claimed
 bits 8-10, and `cap.decode()` silently returned `[]` for every 0x5F5 frame.
 Capture-driven investigation disproved `ClimaIdle` (WI-DBC-1, 2026-07-23 —

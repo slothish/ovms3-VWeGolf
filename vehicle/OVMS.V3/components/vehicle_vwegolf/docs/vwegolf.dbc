@@ -52,7 +52,7 @@ BO_ 1428 ChargeManagement: 8 ChargeCtrl
  SG_ ChargeTimerMode : 21|2@1+ (1,0) [0|3] "" OVMS
  SG_ ChargeInProgress : 29|1@1+ (1,0) [0|1] "" OVMS
  SG_ ChargeType : 42|2@1+ (1,0) [0|3] "" OVMS
- SG_ ChargePort : 42|2@1+ (1,0) [0|3] "" OVMS
+ SG_ PlugStatus : 52|2@1+ (1,0) [0|3] "" OVMS
  SG_ CabinSetpoint : 56|5@1+ (0.5,15.5) [15.5|31.5] "degC" OVMS
 
 BO_ 1438 BMS_BatTemp: 8 BMS
@@ -361,7 +361,7 @@ CM_ SG_ 1385 StatusByte4 "Byte 4. Constant 0xF8 across all observed states — s
 CM_ SG_ 1385 AuxCurrent "Byte 5. Auxiliary/DC-DC-converter current, 1 A/bit: 0 idle, ~9 A clima-while-parked, ~13 A during CCS DC charge. Tracks the 12 V/DC-DC load, not the HV charge current.";
 CM_ SG_ 1385 AcChargeActive "Byte 1 bit 6. 0x40 set during sustained charging; d[1]=0xf0 also observed (early CP negotiation). Not used as a metric gate — charge_inprogress (0x594) is authoritative.";
 CM_ BO_ 1411 "KCAN. ZV_02 central locking and door open status. Confirmed from captures.";
-CM_ BO_ 1428 "KCAN. HV charge management: duration, timer, plug type, charge state, chargeport, cabin setpoint. ChargeType/ChargePort share same bits — ChargePort derived from non-zero ChargeType. Confirmed from AC Type 2 charge cycle (20260407-131402) and 100% SOC idle (20260407-141135). ChargeType=2 (DC_CCS) confirmed during CCS DC charge (20260712-124542): KCAN wakes briefly at plug-in and charge-stop, silent mid-charge, ChargeType=2 visible t=213.6..278.6. NOTE: ChargeType/ChargePort bit overlap makes cantools message decode raise DecodeError — decode this frame from raw bytes (bits 42-43).";
+CM_ BO_ 1428 "KCAN. HV charge management: duration, timer, plug type, plug status, charge state, cabin setpoint. Confirmed from AC Type 2 charge cycle (20260407-131402) and 100% SOC idle (20260407-141135). ChargeType=2 (DC_CCS) confirmed during CCS DC charge (20260712-124542): KCAN wakes briefly at plug-in and charge-stop, silent mid-charge, ChargeType=2 visible t=213.6..278.6.";
 CM_ BO_ 1438 "KCAN. HV battery pack temperature from BMS. Confirmed from captures.";
 CM_ BO_ 1482 "KCAN. HV battery REMAINING energy content (tracks SoC; 5 kWh observed at 18% SoC 2026-07-10). NOT pack capacity — earlier BatCapacity name was wrong. Encoding inferred; values plausible.";
 CM_ BO_ 1514 "KCAN 0x5EA. Clima ECU broadcast status (StandklimaStatus_02). ClimaRemoteMode here = 'ECU energized' (ignition/ACC or remote session), NOT cabin conditioning — do not use for ms_v_env_hvac (it pins/couples to ignition; capture all-168388a82-...-224827). Run-state is 0x3B5 ClimaRunning. ClimaCabinTemp here is the PRIMARY ms_v_env_cabintemp source (WI-cabintemp-1, 2026-07-16): 0x066E InnenTemp d[4] is permanently 0xFE ('not ready') on this car, disproven across all 22 captures on record.";
@@ -423,6 +423,8 @@ CM_ SG_ 1158 LatSign "0=North, 1=South. Bit 55 (d[6] MSB). Inferred from bit lay
 CM_ SG_ 1158 Longitude "Factor 1e-6 deg/LSB. Magnitude only (28 bits). Apply LonSign for hemisphere.";
 CM_ SG_ 1158 LonSign "0=East, 1=West. Bit 56 (d[7] bit 0). Inferred from bit layout; confirmed 0 for known N/E location. Needs S/W capture to fully verify.";
 CM_ SG_ 1411 Locked "1 = locked externally (ZV external lock signal).";
+CM_ SG_ 1428 ChargeType "Active HV mode, not a cable indicator: 3 is seen with PlugStatus 1 during remote clima (20260524-221008) and 0 with PlugStatus 3 before and after a charge. 3 is also seen with ChargeInProgress=1 on AC (20260428-095821) and DC (20260503-132333); clima running during those charges is unconfirmed.";
+CM_ SG_ 1428 PlugStatus "Steps 1-2-3 at plug-in and 3-2-1 at unplug (AC 20260413-121648, CCS 20260712-124542). 0 only in the first frames after a KCAN wake: not a cable state.";
 CM_ SG_ 1428 ChargeTimerMode "Raw value 1 = timer active. Other values = timer inactive.";
 CM_ SG_ 1428 CabinSetpoint "Factor 0.5 degC/LSB, offset +15.5 degC. Range 15.5–31.5 degC.";
 CM_ SG_ 1514 ClimaCabinTemp "Climatronic ECU cabin sensor. PRIMARY ms_v_env_cabintemp source (WI-cabintemp-1, 2026-07-16). Raw >= 1020 (>= 62.0 degC) is ECU 'not available' sentinel — firmware discards.";
@@ -442,8 +444,8 @@ VAL_ 949 ClimaRunning 0 "Off" 1 "On" ;
 VAL_ 1516 ClimaStatus 4 "Idle" 7 "Active" ;
 VAL_ 1646 ClimaRunning 0 "Off" 1 "On" ;
 VAL_ 391 GearPosition 2 "Park" 3 "Reverse" 4 "Neutral" 5 "Drive" 6 "B_mode" ;
-VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" 3 "CableConnected_NotCharging" ;
-VAL_ 1428 ChargePort 0 "No_cable" 1 "Connected" 2 "Connected" 3 "Connected" ;
+VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" 3 "ParkingClimate" ;
+VAL_ 1428 PlugStatus 0 "Init" 1 "No_plug" 2 "Plugged_not_locked" 3 "Plugged_locked" ;
 VAL_ 1428 ChargeTimerMode 0 "Inactive" 1 "Active" 2 "Unknown_2" 3 "Unknown_3" ;
 VAL_ 1428 ChargeInProgress 0 "Idle" 1 "Charging" ;
 VAL_ 1411 Locked 0 "Unlocked" 1 "Locked" ;

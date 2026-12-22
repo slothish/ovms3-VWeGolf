@@ -15,15 +15,9 @@ Every frame is packed straight from `docs/vwegolf.dbc` signal metadata
 position, bit length, scale, or offset appears as a literal here. Only
 frame IDs, signal names, physical setpoints, and periods do.
 
-cantools' `Message.encode()` cannot be used for every message on this DBC:
-ChargeType/ChargePort double-claim bits 42-43 on 0x594 (documented in the
-DBC CM_ BO_ 1428 comment). `pack_frame()` below hand-packs from signal
-metadata instead, and asserts the requested signals' bit masks are
-disjoint before writing — so a DBC overlap defect fails loudly here
-instead of silently producing a corrupt fixture. (0x5F5's former
-RangeIdeal bit-8-10 overlap was fixed in WI-DBC-1, 2026-07-23 — the
-other signal there was a disproven ghost, see DBC CM_ BO_ 1525 — so the
-self-test below now exercises the 0x594 alias instead.)
+`pack_frame()` below hand-packs from signal metadata so a fixture can set a
+subset of a message's signals, and asserts the requested signals' bit masks
+are disjoint before writing.
 
 Run (from tests/analysis/, with the project .venv active — needs cantools):
     ../../../../.venv/bin/python make_synthetic_crtd.py
@@ -67,9 +61,8 @@ def pack_frame(dbc, frame_id: int, signal_values: dict) -> bytes:
 
     Reads start bit, length, scale, and offset from the DBC message's signal
     metadata — the caller supplies only signal names and physical setpoints.
-    Asserts the requested signals occupy disjoint bit ranges; a defect like
-    the 0x594 ChargeType/ChargePort overlap raises `OverlapError` instead of
-    silently producing a corrupt frame.
+    Asserts the requested signals occupy disjoint bit ranges; an overlap raises
+    `OverlapError` instead of silently producing a corrupt frame.
 
     Only little-endian (Intel, "@1") unsigned signals are supported — every
     signal used by the fixtures below is one of those.
@@ -110,30 +103,24 @@ def pack_frame(dbc, frame_id: int, signal_values: dict) -> bytes:
     return bytes((frame_int >> (i * 8)) & 0xFF for i in range(dlc))
 
 
-def _self_test_overlap_detection(dbc) -> None:
-    """Prove the disjointness assert actually fires on the known 0x594 alias.
+_OVERLAP_DBC = """VERSION ""
 
-    ChargeType (42|2) and ChargePort (42|2) share the same bits on
-    ChargeManagement (0x594) — a genuine, still-live same-bits case
-    documented in the DBC CM_ BO_ 1428 comment (out of scope for WI-DBC-1;
-    do not touch it here). Supplying both must raise OverlapError. Runs on
-    every invocation so the guarantee never silently rots.
+BO_ 1 Overlap: 8 X
+ SG_ A : 0|4@1+ (1,0) [0|15] "" X
+ SG_ B : 3|4@1+ (1,0) [0|15] "" X
+"""
 
-    (Formerly exercised the 0x5F5 RangeIdeal bit-8-10 overlap — fixed in
-    WI-DBC-1, 2026-07-23: the other signal there was a disproven ghost,
-    see DBC CM_ BO_ 1525. Repointed here since RangeIdeal/RangeEst no
-    longer overlap anything.)
-    """
+
+def _self_test_overlap_detection() -> None:
+    """Prove pack_frame()'s disjointness assert fires, on a two-signal DBC
+    whose signals share bit 3. Runs on every invocation."""
+    from cantools.database import load_string
     try:
-        pack_frame(dbc, 0x594, {"ChargeType": 1, "ChargePort": 1})
+        pack_frame(load_string(_OVERLAP_DBC, "dbc", strict=False), 1, {"A": 1, "B": 1})
     except OverlapError as e:
         print(f"[self-test] disjointness assert fired as expected: {e}")
         return
-    raise AssertionError(
-        "0x594 ChargeType/ChargePort overlap did NOT raise — "
-        "either the DBC overlap was fixed (update this self-test) or the "
-        "disjointness check regressed (do not silently drop it)"
-    )
+    raise AssertionError("overlapping signals did NOT raise: the disjointness check regressed")
 
 
 def _crtd_line(ts: float, bus: int, frame_id: int, data: bytes) -> str:
@@ -180,8 +167,7 @@ def _build_fixture_b(dbc) -> list[str]:
     """Bus 3 (KCAN) fixture feeding test_crtd_replay_kcan(). Driving IDs
     asserted there (all 1.0 ratio): 0x0FD, 0x5F5, 0x65A, 0x6B7 — all four
     must be present. 0x5EA and 0x594 are bonus coverage (no assert reads
-    them), included to prove the ClimaCabinTemp sentinel guard and the
-    ChargeType/ChargePort overlap avoidance called out in the work item.
+    them), included to prove the ClimaCabinTemp sentinel guard.
     """
     events: list[tuple[float, int, dict]] = []
 
@@ -205,9 +191,7 @@ def _build_fixture_b(dbc) -> list[str]:
     # "not available" sentinel (20.0 degC -> raw 600).
     events += _schedule(0x5EA, {"ClimaCabinTemp": 20.0}, count=10, period=1.0, phase=0.60)
 
-    # 0x594 ChargeManagement — ChargeType ONLY (AC_Type2). Do NOT add
-    # ChargePort here: it double-claims bits 42-43 with ChargeType (see the
-    # DBC CM_ BO_ 1428 comment — this is the documented, not new, overlap).
+    # 0x594 ChargeManagement — AC_Type2 mode only.
     events += _schedule(0x594, {"ChargeType": 1}, count=10, period=1.0, phase=0.75)
 
     lines = []
@@ -228,7 +212,7 @@ def _write_fixture(path: str, header: list[str], lines: list[str]) -> None:
 def main() -> None:
     dbc = load_dbc()
 
-    _self_test_overlap_detection(dbc)
+    _self_test_overlap_detection()
 
     fixture_a = _build_fixture_a(dbc)
     fixture_b = _build_fixture_b(dbc)

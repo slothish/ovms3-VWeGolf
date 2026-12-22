@@ -329,17 +329,41 @@ def cap_ccs():
 def test_chargetype_ccs_dc(cap_ccs, dbc):
     """ChargeType=2 (DC_CCS) during CCS charge; see 20260712-124542.md Notes.
 
-    ChargeType/ChargePort overlap makes cantools raise DecodeError on every
-    0x594 frame, so cap.decode() returns empty — extract bits 42-43 raw
-    (byte 5, bits 2-3) per the vwegolf.dbc SG_ definition.
+    ChargeType is the active HV mode, so it returns to 0 with the cable still in.
     """
-    assert cap_ccs.decode(dbc, "594", "ChargeType") == [], \
-        "cantools 594 decode started working — switch this test to decode()"
-    ct = [(t, (d[5] >> 2) & 0x3) for t, d in cap_ccs.by_id["594"]]
+    ct = cap_ccs.decode(dbc, "594", "ChargeType", decode_choices=False)
     charging = [v for t, v in ct if 214 <= t <= 278]
     assert charging and set(charging) == {2}, \
         f"expected ChargeType=2 throughout CCS window, got {set(charging)}"
     assert ct[0][1] == 0 and ct[-1][1] == 0, "ChargeType should be 0 outside charge"
+
+
+def _states(values):
+    """Collapse a [(t, v), ...] trajectory to its sequence of distinct states."""
+    out = []
+    for _, v in values:
+        if not out or out[-1] != v:
+            out.append(v)
+    return out
+
+
+@pytest.mark.parametrize("fixture", ["cap_charge", "cap_ccs"])
+def test_plugstatus_plug_cycle(fixture, request, dbc):
+    """PlugStatus steps no plug > not locked > locked and back over one plug cycle.
+
+    AC: 20260413-121648.md "0x594 ChargeManagement". CCS: 20260712-124542.md Sequence.
+    """
+    plug = request.getfixturevalue(fixture).decode(
+        dbc, "594", "PlugStatus", decode_choices=False)
+    assert _states(plug) == [1, 2, 3, 2, 1]
+
+
+def test_plugstatus_independent_of_hv_mode(cap_range_sentinel, dbc):
+    """Remote clima raises ChargeType 3 without a plug; see 20260524-221008.md
+    (remote clima session, no charge)."""
+    frames = cap_range_sentinel.decode(dbc, "594", decode_choices=False)
+    clima = [f["PlugStatus"] for _, f in frames if f["ChargeType"] == 3]
+    assert clima and set(clima) == {1}, f"expected no plug, got {set(clima)}"
 
 
 def test_charging_bit_ccs_window(cap_ccs):
