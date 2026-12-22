@@ -376,6 +376,22 @@ def test_charging_bit_ccs_window(cap_ccs):
 
 
 # ---------------------------------------------------------------------------
+# 0x583 ZV_02 — central locking
+# ---------------------------------------------------------------------------
+
+CAP_UNLOCK = os.path.join(
+    CANDUMPS,
+    "can3-dff221ec0-dirty_ota_0_edge-20260422-114637.crtd")
+
+
+def test_locked_follows_unlock(dbc):
+    """Starts locked, then unlocked once; see 20260422-114637.md ("car locked,
+    unlocked"). Here byte 2 is 0x05, so its bit 1 never shows the car as locked."""
+    locked = load(CAP_UNLOCK, bus=3).decode(dbc, "583", "Locked", decode_choices=False)
+    assert _states(locked) == [2, 1]
+
+
+# ---------------------------------------------------------------------------
 # 0x5F5 Instruments_Range — RangeIdeal is 11 bits (0-10); a former 8-bit
 # signal at bits 8|8 double-claimed bits 8-10 and made cantools raise
 # DecodeError on the whole message (WI-DBC-1, 2026-07-23, disproven and
