@@ -92,32 +92,27 @@ enum ProfileOperation : uint8_t {
 
 // ⚠⚠ HARD SAFETY LIMIT — the BCU must NEVER be written a maxCurrent above 0x20 (32 A). A higher
 // value BREAKS the car's charging and requires a dealer/factory reset to recover (confirmed on-car).
-// 0x20 is the top of the allowed set; EVERY profile-write path must clamp to this ceiling, and the
-// value is capped again in the arm encoder (SendArm) so even a preserved/garbled read-back can't
-// exceed it. Do not raise this constant.
+// 0x20 is the car's own "Max" setting; EVERY profile-write path must clamp to
+// this ceiling, and the value is capped again in the arm encoder (SendArm) so even a preserved/garbled
+// read-back can't exceed it. Do not raise this constant.
 constexpr uint8_t kMaxCurrentHardLimit = 0x20;  // 32 A — absolute ceiling, do not exceed, ever
 
-// Allowed BCU charge-current settings, raw amps PER PHASE (profile record byte [2]). The car's UI
-// only offers 5, 10, 13, and "Max" = 0x20 (32; the hardware itself caps around 16 A) — any other
-// value is rejected/overturned by the car, so snap a requested amp value to the nearest allowed one
-// before writing. [ON-CAR observed; note the firmware-RE CarE_TractionProfileListTransformer set
-// also listed 16, but the car does NOT expose/accept it.]
-constexpr uint8_t kMaxCurrentSteps[] = {5, 10, 13, 32};
+// Charge-current setting, raw amps PER PHASE (profile record byte [2]). Any whole amp value from 2 to 32
+// is written as requested, not snapped to the steps the car's UI offers (5, 10, 13, "Max" = 32): the car
+// charges with values outside those steps (2 A tested). The floor is 2 A, the lowest value that charges
+// steadily on the car: at 1 A the car keeps stopping and restarting the charge.
+constexpr uint8_t kMaxCurrentMin = 2;
 inline uint8_t clampMaxCurrent(uint16_t amps) {
-  if (amps > kMaxCurrentHardLimit) amps = kMaxCurrentHardLimit;  // never snap above the hard ceiling
-  uint8_t best = kMaxCurrentSteps[0];
-  uint16_t bestDist = 0xFFFF;
-  for (uint8_t v : kMaxCurrentSteps) {
-    uint16_t dist = amps > v ? (uint16_t)(amps - v) : (uint16_t)(v - amps);
-    if (dist < bestDist) { bestDist = dist; best = v; }
-  }
-  return best;
+  if (amps > kMaxCurrentHardLimit) return kMaxCurrentHardLimit;
+  if (amps < kMaxCurrentMin) return kMaxCurrentMin;
+  return (uint8_t)amps;
 }
 
 // ProfileOperation2 bitfield (profile record byte [1]). [RE]
 enum ProfileOperation2 : uint8_t {
   PO2_WINDOW_HEATER_FRONT = 0x01,
   PO2_WINDOW_HEATER_REAR  = 0x02,
+  PO2_WINDOW_HEATERS      = PO2_WINDOW_HEATER_FRONT | PO2_WINDOW_HEATER_REAR,
   PO2_PARK_HEATER         = 0x04,
   PO2_PARK_HEATER_AUTO    = 0x08,
 };
@@ -225,9 +220,13 @@ inline bool decodeTimer(const uint8_t* rec, uint16_t len, Timer& out) {
 
 // TimerState (func 0x13): 2-byte body {enabledMask, 0x00}; bit i => timer (i+1)
 // programmed/enabled. [FW+WIRE]
+// Writes carry only the bits of timers 1-3: the e-Golf has three departure timers (the car's own
+// screen offers three, and the BCU's FunctionList has no timer 4 function, 0x17), so a timer 4 bit
+// is never written. Reads keep all four bits.
+constexpr uint8_t kTimerMaskWritable = 0x07;
 inline size_t encodeTimerState(uint8_t* out, size_t cap, uint8_t enabledMask) {
   if (cap < 2) return 0;
-  out[0] = (uint8_t)(enabledMask & 0x0F); out[1] = 0x00; return 2;
+  out[0] = (uint8_t)(enabledMask & kTimerMaskWritable); out[1] = 0x00; return 2;
 }
 inline bool timerEnabled(uint8_t stateByte, uint8_t slot /*1..4*/) {
   return (slot >= 1 && slot <= 4) && (stateByte & (1u << (slot - 1))) != 0;
@@ -286,13 +285,17 @@ inline bool decodePowerProviderRA2(const uint8_t* rec, uint16_t len, PowerProvid
 // Two-byte body. PROVEN on the wire (command id 0x17332501): {0x00,0x01} starts
 // the immediate/global profile (profile 0), {0x00,0x00} stops it.
 //
-// The byte model for NON-global (timer) profiles is UNRESOLVED -- two RE sources
-// disagree and no capture exercises it:
-//   * OCU firmware:  {0x00, bitmap}    bit0=profile0, bits 1..3=timer 1..3
-//   * MIB2 firmware: {profileId, ctl}  byte0 selects the profile, byte1 = 0/1
-// Both collapse to {0x00,0x01}/{0x00,0x00} for the global case, which is all the
-// captures show. Only the proven global start/stop is exposed, plus a raw builder;
-// neither timer model is baked in.
+// Byte model: {profileId, ctl} -- byte0 selects the profile, byte1 = 1 start / 0
+// stop. Used by the MIB2 firmware and by the OCU's baphandler 3.81.81
+// (bap_handle_immediately_control_stm), which sends it as a BAP method (SetGet,
+// answered by Processing 39 58 / Result 49 58). [FW] (An earlier OCU reading of
+// {0x00, bitmap} is superseded.) Only profile 0 is proven on the wire, so only the
+// global start/stop is exposed, plus a raw builder.
+//
+// The trigger always acts on what profile 0 is armed for: cabin climate (op 0x06,
+// op2 0x00), window heating (op 0x04, op2 0x03) or charge (op 0x01). The OCU runs
+// climate and window heating as separate arm + trigger sequences and never sends
+// both in one profile write. [FW: RemotePreTripClimatisation*]
 inline void buildOperationModeRaw(uint8_t (&body)[2], uint8_t b0, uint8_t b1) {
   body[0] = b0;
   body[1] = b1;
@@ -313,10 +316,11 @@ inline void buildClimateStop(uint8_t (&body)[2])  { buildOperationModeRaw(body, 
 //   [3]  minChargeLevel (%)                       [WIRE]
 //   [4-5] minRange (LE u16)                        [RE]
 //   [6]  targetChargeLevel (%)                    [WIRE]
-//   [7]  targetChargeDuration                       [RE]
-//   [8-9] targetChargeRange (LE u16)                [RE]
-//   [10] unitRange                                  [RE]
-//   [11] rangeCalculationSetup                      [RE]
+//   [7-8] targetChargeDuration (LE u16)             [RE]
+//   [9-10] targetChargeRange (LE u16)               [RE]
+//   [11] unitRange (high nibble) | rangeCalculationSetup (low nibble)  [RE]
+//        (widths of [7..11] per baphandler bap_send_profile_setget; all bytes are
+//        still read and written verbatim, so the RMW is unaffected)
 //   [12] temperature (raw; see tempToRaw)          [WIRE]
 //   [13] temperatureUnit                            [RE]
 //   [14] leadTime                                   [RE]
@@ -336,10 +340,10 @@ struct Profile {
   uint8_t minChargeLevel = 0;
   uint16_t minRange = 0;
   uint8_t targetChargeLevel = 0;
-  uint8_t targetChargeDuration = 0;
+  uint16_t targetChargeDuration = 0;
   uint16_t targetChargeRange = 0;
-  uint8_t unitRange = 0;
-  uint8_t rangeCalculationSetup = 0;
+  uint8_t unitRange = 0;              // [11] high nibble
+  uint8_t rangeCalculationSetup = 0;  // [11] low nibble
   uint8_t temperatureRaw = 0;
   uint8_t temperatureUnit = 0;
   uint8_t leadTime = 0;
@@ -370,6 +374,10 @@ struct ArrayResult {
   bool complete = false;     // decoded all `declared` records
   bool truncated = false;    // stopped because out[] (maxOut) filled first
   bool malformed = false;    // stopped on a bad record / header (or header too short)
+  // Record type from the header, the same for every element: 0 = full RA0 record, 6 = compact RA6
+  // (only operation, operation2, maxCurrent and targetChargeLevel are real, the rest is zero -- never a
+  // list entry or a read-modify-write base).
+  uint8_t recordAddr = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -386,8 +394,11 @@ struct ArrayResult {
 //   [4] elementCount   (2 bytes, LE, if LargeIdx=1)
 //   then, per element: [position (1 or 2 bytes) if PosTransmit] + record
 //
-// This decoder handles RecordAddr=0 (the 20-byte full record). Only the full
-// format has been observed; compact (RecordAddr=6, 4 bytes) elements are skipped.
+// This decoder handles RecordAddr=0 (the 20-byte full record) and RecordAddr=6
+// (4 bytes: operation, operation2, maxCurrent, targetChargeLevel); the record type
+// comes back in ArrayResult::recordAddr. Only the full format has been observed;
+// baphandler decodes RA0..RA7, but only ever writes RA0. Any other record type is
+// not modeled and the array is reported malformed (count 0).
 // The global "Optionen"/immediate profile is element 0; it holds the climate
 // target temperature and global charge limits.
 //
@@ -550,7 +561,7 @@ enum ClimateHeater : uint8_t {
   CH_SEAT_RL      = 0x04,  // [FW]
   CH_SEAT_RR      = 0x08,  // [FW]
   CH_WINDOW_FRONT = 0x10,  // [WIRE] windscreen heating running
-  CH_WINDOW_REAR  = 0x20,  // [WIRE] rear window heating running
+  CH_WINDOW_REAR  = 0x20,  // [WIRE] rear window heating running (xvg windowheat)
 };
 
 enum ClimateStateValue : uint8_t {
@@ -607,7 +618,7 @@ inline bool heaterStateIsAbort(uint8_t s) {
 // ChargeState (func 0x11), 9 bytes [WIRE]:
 //   [0]   chargeMode (high nibble, ChargeModeValue) | chargeState (low nibble, ChargeStateValue)
 //   [1]   SOC % (0xFF = unknown, e.g. right after wake) [WIRE: matched the car at 82 % and 62 %]
-//   [2-3] remaining charge time, minutes, u16le; 0xFFFF = none [WIRE, AC charging: counted
+//   [2-3] remaining charge time, minutes in 5-minute steps, u16le; 0xFFFF = none [WIRE, AC charging: counted
 //         down 190 -> 175, while 0x594's time-to-full read 170 min a few minutes later]
 //   [4-7] not decoded (ff ff 00 ff so far)
 //   [8]   startReason (high nibble) | batteryClimateState (low nibble) [FW: baphandler]. Read 0x01 idle
@@ -688,6 +699,17 @@ size_t plugLockSetupName(uint8_t v, char* out, size_t cap);
 size_t plugLockStateName(uint8_t v, char* out, size_t cap);
 size_t plugSupplyName(uint8_t v, char* out, size_t cap);
 size_t plugStateName(uint8_t v, char* out, size_t cap);
+
+// BAP error reply (opcode 7): the BCU rejects a request with an error code in the first body byte.
+// Only codes seen on the e-Golf get a name; any other code is reported as "unknown error" together
+// with its value, so the raw code still reaches the user.
+enum BapErrorCode : uint8_t {
+  ERR_START_REFUSED = 0x42,  // [WIRE] start refused, charge plug not locked: a charge start got 0x42
+                             // with the cable unplugged, and with it plugged in (supply active) but
+                             // unlocked
+};
+// Error code -> text: the name, or "unknown error". Returns the string length (truncated to cap - 1).
+size_t bapErrorName(uint8_t code, char* out, size_t cap);
 
 // GetAll (func 0x01) reply: every property value in function order, concatenated. Values longer than
 // 6 bytes carry a u16le length prefix; shorter ones are fixed-size [WIRE: a 79-byte

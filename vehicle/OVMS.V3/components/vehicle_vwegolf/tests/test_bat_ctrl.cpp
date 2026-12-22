@@ -429,6 +429,7 @@ void test_climate_multiple_commands_stale_partials() {
     CHECK(sent_trigger(kcan(v)), "command 1: profile read -> trigger");
     auto e1 = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
     v->IncomingFrameCan3(&e1);  // confirm
+    for (uint32_t i = 1; i <= 3; i++) call_ticker1(v, i);  // command 1 finishes (busy until then)
 
     // Leave half-reassembled telegrams BETWEEN commands: long-telegram START frames on every group
     // that are never continued, plus a continuation that would fit one of them (mirrors frames lost
@@ -809,11 +810,53 @@ void test_error_aborts_no_retry_no_confirm() {
     for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
     CHECK(!sent_trigger(kcan(v)), "no trigger re-fire after the BAP ERROR (retry stopped)");
     CHECK(MyNotify.count >= 1, "rejected command raises a failure notification");
-    CHECK(MyNotify.last_value.find("rejected") != std::string::npos,
-          "reason is 'rejected' — the stray 49 58 01 did NOT confirm success");
+    CHECK(MyNotify.last_value == "Charge command failed: rejected by the battery control unit",
+          "reason is 'rejected' (no error code sent) — the stray 49 58 01 did NOT confirm success");
 
     delete v;
 }
+
+// A BAP error's code goes into the failure notification and the CLI result. Only codes seen on the car
+// get a name: 0x42 for a charge start with the plug not locked (79 58 42). Any other code is "unknown error".
+void test_error_code_named() {
+    printf("\ntest_error_code_named\n");
+    char s[128];
+    bap::egolf::bapErrorName(0x42, s, sizeof(s));
+    CHECK(strcmp(s, "start refused, charge plug not locked") == 0, "0x42 = start refused, charge plug not locked");
+    for (uint8_t code : {0x41, 0x44, 0x46, 0x55}) {
+        bap::egolf::bapErrorName(code, s, sizeof(s));
+        CHECK(strcmp(s, "unknown error") == 0, "codes not seen on the car = unknown error");
+    }
+
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    v->CommandStartCharge();
+    advance_to_profile_phase(v);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // arm
+    inject_arm_echo(v);                                                                // -> trigger
+    auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58, 0x42});
+    v->IncomingFrameCan3(&err);
+    for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(MyNotify.last_subtype == "xvg.charge" &&
+          MyNotify.last_value == "Charge command failed: rejected by the battery control unit: "
+                                 "start refused, charge plug not locked (error 0x42)",
+          "charge start rejected with 0x42: notification names the reason and the code");
+
+    // A CLI read the BCU rejects (0x41): LIST_FAILED, and RejectionText gives the CLI the same text.
+    CHECK(v->test_batctrl().ListProfiles(), "profile list accepted");
+    CHECK(!v->test_batctrl().RejectionText(s, sizeof(s)), "a new command clears the previous rejection");
+    advance_to_profile_phase(v);
+    auto err41 = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x59, 0x41});
+    v->IncomingFrameCan3(&err41);
+    for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, 100 + i);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_FAILED, "CLI read: LIST_FAILED");
+    CHECK(v->test_batctrl().RejectionText(s, sizeof(s)) &&
+          strcmp(s, "rejected by the battery control unit: unknown error (error 0x41)") == 0,
+          "CLI read rejected with 0x41: RejectionText gives the code");
+    delete v;
+}
+
 
 void test_profile_read_populates_metrics() {
     printf("\ntest_profile_read_populates_metrics\n");
@@ -869,12 +912,14 @@ void test_set_charge_current_auto_apply() {
 
 void test_set_charge_current_clamps() {
     printf("\ntest_set_charge_current_clamps\n");
-    // maxCurrent must snap to an allowed BCU step {5,10,13,32} (the car's actual selection; no 16).
-    CHECK(bap::egolf::clampMaxCurrent(13) == 13, "13 A is exact (allowed)");
-    CHECK(bap::egolf::clampMaxCurrent(12) == 13, "12 A snaps to 13");
-    CHECK(bap::egolf::clampMaxCurrent(16) == 13, "16 A snaps to 13 (not an allowed step)");
-    CHECK(bap::egolf::clampMaxCurrent(7)  == 5,  "7 A snaps to 5");
-    CHECK(bap::egolf::clampMaxCurrent(0)  == 5,  "0 A snaps to 5 (min)");
+    // maxCurrent passes through unchanged from 2 to 32 A and is clamped outside that range.
+    CHECK(bap::egolf::clampMaxCurrent(13) == 13, "13 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(7)  == 7,  "7 A passes through (not a car-UI step)");
+    CHECK(bap::egolf::clampMaxCurrent(16) == 16, "16 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(4)  == 4,  "4 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(2)  == 2,  "2 A is the minimum");
+    CHECK(bap::egolf::clampMaxCurrent(1)  == 2,  "1 A raised to the 2 A minimum");
+    CHECK(bap::egolf::clampMaxCurrent(0)  == 2,  "0 A raised to the 2 A minimum");
     // SAFETY: never above the 0x20 hard limit (a higher value bricks the car's charging).
     CHECK(bap::egolf::clampMaxCurrent(32)  == 0x20, "32 A = 'Max' = the hard ceiling 0x20");
     CHECK(bap::egolf::clampMaxCurrent(40)  == 0x20, "40 A capped to 0x20 (hard limit)");
@@ -966,7 +1011,7 @@ void test_list_profiles_readonly() {
     auto* v = new OvmsVehicleVWeGolf();
 
     // No Ticker1 call anywhere in this test: the read must complete with the tick stalled, as it is
-    // while an MQTT command blocks the network task (2026-11-24 15:36: the wake was never repeated).
+    // while an MQTT command blocks the network task (seen on the car: the wake was never repeated).
     CHECK(v->test_batctrl().ListProfiles(), "ListProfiles() accepted (no command in flight)");
     CHECK(ext_frames(kcan(v), NM_WAKE_ID).size() == 2,
           "both wake frames sent by the command itself, before any tick");
@@ -1688,6 +1733,861 @@ void test_status_getall_older_than_status() {
     delete v;
 }
 
+// ---------------------------------------------------------------------------
+// OCU-style arming: climate and window heating as separate sequences
+// ---------------------------------------------------------------------------
+
+static const uint8_t kBothWindows =
+    bap::egolf::PO2_WINDOW_HEATERS;
+
+// make_profile0_array with a chosen operation2 byte (record [1], body index 7).
+static std::vector<uint8_t> make_profile0_array_op2(uint8_t op, uint8_t op2) {
+    std::vector<uint8_t> b = make_profile0_array(op);
+    b[7] = op2;
+    return b;
+}
+
+// Run a trigger op from CP_PROFILE through the arm: inject profile 0 (op / op2), return the RA0
+// record written (empty if the arm write was skipped).
+static std::vector<uint8_t> arm_record(OvmsVehicleVWeGolf* v, uint8_t op, uint8_t op2) {
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array_op2(op, op2));
+    auto arm = arm_write_body(kcan(v));
+    if (arm.size() < 4 + 20) return {};
+    return std::vector<uint8_t>(arm.begin() + 4, arm.end());
+}
+
+// Climate arms cabin climate only (OCU setOperation(false, true, false, false)): the window heater
+// bits are cleared, seat bits stay as stored.
+void test_climate_arm_clears_window_bits() {
+    printf("\ntest_climate_arm_clears_window_bits\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    v->CommandClimateControl(true);
+    auto rec = arm_record(v, 0x31, 0x03);  // charge + FL seat; front + rear window stored
+    CHECK(rec.size() >= 20, "climate arm writes the RA0 record");
+    if (rec.size() >= 20) {
+        CHECK(rec[0] == 0x36, "op 0x31 -> 0x36: climate + on-battery, charge cleared, FL seat kept");
+        CHECK(rec[1] == 0x00, "op2 0x03 -> 0x00: window heater bits cleared");
+        CHECK(rec[12] == 0x78, "temperature preserved");
+    }
+    delete v;
+
+    // Same op but window bits stored: the arm must still write (skip-write compares op2 too).
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandClimateControl(true);
+    rec = arm_record(v, 0x06, 0x01);
+    CHECK(rec.size() >= 20 && rec[1] == 0x00, "op already 0x06 but op2 0x01 -> write op2 0x00 (no skip)");
+    CHECK(!sent_trigger(kcan(v)), "trigger waits for the arm echo");
+    delete v;
+
+    // Op and op2 already right: skip the write, trigger at once.
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandClimateControl(true);
+    rec = arm_record(v, 0x06, 0x00);
+    CHECK(rec.empty(), "op 0x06 / op2 0x00 already armed -> write skipped");
+    CHECK(sent_trigger(kcan(v)), "skipped arm triggers immediately");
+    delete v;
+
+    // Charge clears the window bits too.
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandStartCharge();
+    rec = arm_record(v, 0x06, 0x03);
+    CHECK(rec.size() >= 20 && rec[0] == 0x01 && rec[1] == 0x00, "charge arm: op 0x01, op2 cleared");
+    delete v;
+}
+
+// ClimateState with climate idle and the seat / window heater state running with both windows on.
+static const std::vector<uint8_t> kHeatBothNoClimate = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbc, 0x30};
+// ClimateState with climate idle and the heater state running with the rear window on. [WIRE]
+static const std::vector<uint8_t> kHeatRearNoClimate = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbc, 0x20};
+
+// Number of OperationMode triggers "29 58 00 <flag>" (1 start, 0 stop) sent on the command id.
+static int count_triggers(canbus* bus, uint8_t flag);
+
+// Window heating = the OCU's StartWindowHeating: op 0x04 (no climate, no charge) + op2 front + rear,
+// then the same trigger; confirmed by the ClimateState heater state without touching v.e.hvac.
+void test_window_heat_sequence() {
+    printf("\ntest_window_heat_sequence\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "WindowHeat(true, both) accepted");
+    auto rec = arm_record(v, 0x06, 0x00);  // after a climate start
+    CHECK(rec.size() >= 20, "window heat arm writes the RA0 record");
+    if (rec.size() >= 20) {
+        CHECK(rec[0] == 0x04, "op 0x06 -> 0x04: on-battery only, climate cleared");
+        CHECK(rec[1] == 0x03, "op2 0x00 -> 0x03: front + rear window");
+        CHECK(rec[2] == 0x20 && rec[12] == 0x78 && memcmp(rec.data() + 20, "Optionen", 8) == 0,
+              "current, temperature and name preserved");
+    }
+    CHECK(!sent_trigger(kcan(v)), "no trigger before the arm echo");
+    inject_arm_echo(v);
+    CHECK(sent_trigger(kcan(v)), "arm echo releases '29 58 00 01'");
+    auto echo = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    v->IncomingFrameCan3(&echo);
+    inject_bap_status(v, bap::egolf::FUNC_CLIMATE_STATE, kHeatBothNoClimate);
+    CHECK(!hvac_on(), "window heating confirm leaves v.e.hvac alone");
+    for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "confirmed window heating releases with no notification");
+    delete v;
+
+    // Seat bits stay as stored (the OCU keeps them); OFF arms the same bits, then stops.
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    CHECK(v->test_batctrl().WindowHeat(false, kBothWindows), "WindowHeat(false, both) accepted");
+    rec = arm_record(v, 0x16, 0x00);
+    CHECK(rec.size() >= 20 && rec[0] == 0x14 && rec[1] == 0x03, "OFF: op 0x16 -> 0x14 (FL seat kept), op2 0x03");
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 0) == 1, "OFF sends '29 58 00 00'");
+    delete v;
+}
+
+// A START the BCU processes and then reports failed (39 58 Processing, then 49 58 00 — e.g. a
+// front-window-only start) ends the command at once: no more triggers, one notification. Without
+// a Processing indication a "49 58 00" is not taken as a refusal; Processing then 01 confirms.
+void test_start_refused() {
+    printf("\ntest_start_refused\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    auto result_off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    auto result_on  = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+
+    CHECK(v->test_batctrl().WindowHeat(true, bap::egolf::PO2_WINDOW_HEATER_FRONT), "front-only start accepted");
+    arm_record(v, 0x16, 0x00);
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 1) == 1, "one START trigger after the arm echo");
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&result_off);
+    for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(count_triggers(kcan(v), 1) == 1, "processed + 49 58 00 -> no further START triggers");
+    CHECK(MyNotify.count == 1 && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value.find("not started by the car") != std::string::npos,
+          "one notification: not started by the car");
+    CHECK(MyNotify.last_value == "WindowHeat command failed: not started by the car (it processed the start "
+                                 "and reported it failed)", "the notification is not truncated");
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "the next command is accepted");
+    delete v;
+
+    // "49 58 00" without Processing (e.g. a stale echo): keep waiting / retrying as before.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+    arm_record(v, 0x16, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&result_off);
+    call_ticker1(v, 1);
+    call_ticker1(v, 2);
+    CHECK(count_triggers(kcan(v), 1) == 2, "no Processing: a 49 58 00 does not end the command (trigger re-sent)");
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&result_on);
+    inject_bap_status(v, bap::egolf::FUNC_CLIMATE_STATE, kHeatBothNoClimate);
+    for (int i = 3; i <= VWEGOLF_BATCTRL_WAKE_SECS + 3; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "Processing, 49 58 01, heater running: confirmed with no notification");
+    delete v;
+
+    // Climate the same way (seen on the car: a climate start while the car was in use, and one while
+    // plugged in without supply): processed, then 49 58 00 -> failed at once, one trigger, v.e.hvac off.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    result_off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    CHECK(v->CommandClimateControl(true) == Success, "climate start accepted");
+    arm_record(v, 0x04, 0x00);
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 1) == 1, "climate: one START trigger after the arm echo");
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&result_off);
+    for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(count_triggers(kcan(v), 1) == 1, "climate: processed + 49 58 00 -> not re-sent");
+    CHECK(MyNotify.count == 1 && MyNotify.last_subtype == "xvg.climate" && MyNotify.last_value ==
+          "Climate command failed: not started by the car (it processed the start and reported it failed)",
+          "climate: failed at once, not started by the car");
+    CHECK(!hvac_on(), "climate: v.e.hvac stays off");
+    delete v;
+}
+
+// A window heating STOP while a fresh ClimateState says heating isn't running ends at once, with
+// no arm and no trigger (the OCU's check; such a stop left the BCU in Processing for 25 s on-car). With
+// heating running, or no ClimateState heard, the stop goes out as before.
+void test_heat_stop_when_idle() {
+    printf("\ntest_heat_stop_when_idle\n");
+    using namespace bap::egolf;
+    const std::vector<uint8_t> kHeatIdle    = {0x11, 0x00, 0x00, 0x0a, 0x00, 0xcb, 0x00};  // climate running
+    const std::vector<uint8_t> kHeatRunning = {0x11, 0x00, 0x00, 0x0a, 0x00, 0xcc, 0x20};  // + rear window
+    // Only a ClimateState since the command began counts (csBeforeBegin: an older one is not used).
+    struct Case { const std::vector<uint8_t>* cs; bool csBeforeBegin; bool stopSent; const char* what; };
+    const Case cases[] = {
+        {&kHeatIdle,    false, false, "window OFF, heater idle -> no arm, no stop"},
+        {&kHeatRunning, false, true,  "window OFF, heater running -> arm + stop"},
+        {nullptr,       false, true,  "window OFF, no ClimateState heard -> arm + stop"},
+        {&kHeatIdle,    true,  true,  "window OFF, idle status only from before the command -> arm + stop"},
+    };
+    for (const Case& c : cases) {
+        g_metrics = MetricStore{};
+        MyNotify = OvmsNotify{};
+        auto* v = new OvmsVehicleVWeGolf();
+        if (c.cs && c.csBeforeBegin) inject_bap_status(v, FUNC_CLIMATE_STATE, *c.cs);
+        CHECK(v->test_batctrl().WindowHeat(false, kBothWindows), "stop accepted");
+        advance_to_profile_phase(v);
+        if (c.cs && !c.csBeforeBegin) inject_bap_status(v, FUNC_CLIMATE_STATE, *c.cs);  // the wake GetAll
+        kcan(v)->tx_log.clear();
+        inject_bap_status(v, FUNC_PROFILES_ARRAY, make_profile0_array_op2(0x16, 0x00));
+        const int arms = arm_write_body(kcan(v)).empty() ? 0 : 1;
+        if (arms) inject_arm_echo(v);
+        const int stops = count_triggers(kcan(v), 0);
+        CHECK(stops == arms && stops == (c.stopSent ? 1 : 0), c.what);
+        if (!c.stopSent) {
+            for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+            CHECK(MyNotify.count == 0, "nothing to stop: ends as done, no failure notification");
+            CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "the next command is accepted");
+        }
+        delete v;
+    }
+}
+
+// One window (TEST): the arm replaces only the window bits of op2 with the requested one; the other
+// op2 bits (park heater 0x04 / 0x08) stay as read.
+void test_window_heat_single() {
+    printf("\ntest_window_heat_single\n");
+    using namespace bap::egolf;
+    struct Case { uint8_t windows, op2In, op2Out; const char* what; };
+    const Case cases[] = {
+        {PO2_WINDOW_HEATER_REAR,  0x00, 0x02, "rear only: op2 0x00 -> 0x02"},
+        {PO2_WINDOW_HEATER_FRONT, 0x00, 0x01, "front only: op2 0x00 -> 0x01"},
+        {PO2_WINDOW_HEATER_REAR,  0x03, 0x02, "both stored -> rear: 0x03 -> 0x02 (replaced, not OR)"},
+        {PO2_WINDOW_HEATER_REAR,  0x0c, 0x0e, "park heater bits kept: 0x0c -> 0x0e"},
+    };
+    for (const Case& c : cases) {
+        g_metrics = MetricStore{};
+        auto* v = new OvmsVehicleVWeGolf();
+        CHECK(v->test_batctrl().WindowHeat(true, c.windows), "single-window WindowHeat accepted");
+        auto rec = arm_record(v, 0x16, c.op2In);
+        CHECK(rec.size() >= 20 && rec[0] == 0x14 && rec[1] == c.op2Out, c.what);
+        delete v;
+    }
+
+    // Already armed for the same window: no write, trigger at once.
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+    CHECK(v->test_batctrl().WindowHeat(true, PO2_WINDOW_HEATER_REAR), "rear again accepted");
+    auto rec = arm_record(v, 0x14, 0x02);
+    CHECK(rec.empty() && sent_trigger(kcan(v)), "op 0x14 / op2 0x02 already armed -> skip write, trigger");
+    delete v;
+
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    CHECK(!v->test_batctrl().WindowHeat(true, 0), "no window selected -> refused");
+    CHECK(!v->test_batctrl().WindowHeat(true, PO2_PARK_HEATER), "a non-window bit alone -> refused");
+    delete v;
+}
+
+// Window heating is confirmed from the ClimateState heater state (low nibble of byte 5) and the
+// heater bits (byte 6), not from 49 58: during climate the BCU answered a windscreen start with
+// "49 58 01" at once while no heater came on (seen on the car). A matching 49 58 only stops the trigger
+// from being re-sent. Climate (high nibble) plays no part: a rear window start without climate confirms.
+void test_heat_confirm_from_climate_state() {
+    printf("\ntest_heat_confirm_from_climate_state\n");
+    using namespace bap::egolf;
+    const uint8_t F = FUNC_CLIMATE_STATE;
+    const std::vector<uint8_t> climateOnly  = {0x05, 0x00, 0x00, 0x0a, 0x00, 0xcb, 0x00};  // [WIRE]
+    const std::vector<uint8_t> climateRear  = {0x05, 0x00, 0x00, 0x0a, 0x00, 0xcc, 0x20};  // [WIRE]
+    const std::vector<uint8_t> idle         = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbb, 0x00};  // [WIRE]
+    const std::vector<uint8_t> bitsNotRun   = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbb, 0x20};  // heater idle, bit set
+
+    // Windscreen during climate: immediate 49 58 01, the heater state never runs -> failed, one trigger.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto on  = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    auto off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    inject_bap_status(v, F, climateOnly);
+    CHECK(v->test_batctrl().WindowHeat(true, PO2_WINDOW_HEATER_FRONT), "windscreen start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&on);
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) {
+        if (i % 13 == 1) inject_bap_status(v, F, climateOnly);
+        call_ticker1(v, i);
+    }
+    CHECK(count_triggers(kcan(v), 1) == 1, "answered trigger is not re-sent");
+    CHECK(MyNotify.count == 1 && MyNotify.last_type == "alert" && MyNotify.last_value ==
+          "WindowHeat command failed: not started by the car (the heater did not come on)",
+          "49 58 01 without the heater running -> failed");
+    delete v;
+
+    // Both windows during climate, only the rear runs -> success with an info note.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    inject_bap_status(v, F, climateOnly);
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&on);
+    inject_bap_status(v, F, climateRear);
+    CHECK(hvac_on(), "climate stays on");
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 1 && MyNotify.last_type == "info" && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value == "Window heating on: rear window; not started by the car: front window",
+          "partial start -> info note naming the window the car did not start");
+    delete v;
+
+    // Rear window without climate (heater bit set, heater state idle first: not enough) -> confirmed.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    CHECK(v->test_batctrl().WindowHeat(true, PO2_WINDOW_HEATER_REAR), "rear start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    inject_bap_status(v, F, bitsNotRun);
+    call_ticker1(v, 1);
+    call_ticker1(v, 2);
+    CHECK(count_triggers(kcan(v), 1) == 2, "heater bit with the heater state idle: not confirmed (trigger re-sent)");
+    inject_bap_status(v, F, kHeatRearNoClimate);
+    v->IncomingFrameCan3(&on);
+    CHECK(!hvac_on(), "rear window alone leaves v.e.hvac off");
+    for (int i = 3; i <= VWEGOLF_BATCTRL_WAKE_SECS + 3; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "rear window running without climate: confirmed, no notification");
+    delete v;
+
+    // Stop: 49 58 00 alone doesn't confirm; the heater state leaving "running" does.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    CHECK(v->test_batctrl().WindowHeat(false, PO2_WINDOW_HEATER_REAR), "rear stop accepted");
+    arm_record(v, 0x04, 0x02);  // no ClimateState heard yet -> arm + stop
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&off);
+    inject_bap_status(v, F, kHeatRearNoClimate);  // a heartbeat from before the stop
+    call_ticker1(v, 1);
+    inject_bap_status(v, F, idle);
+    for (int i = 2; i <= VWEGOLF_BATCTRL_WAKE_SECS + 2; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "stop confirmed once the heater state is idle");
+    delete v;
+
+    // Stop that the car never carries out -> "not stopped by the car".
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    CHECK(v->test_batctrl().WindowHeat(false, PO2_WINDOW_HEATER_REAR), "rear stop accepted");
+    arm_record(v, 0x04, 0x02);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&off);
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) {
+        if (i % 13 == 1) inject_bap_status(v, F, climateRear);
+        call_ticker1(v, i);
+    }
+    CHECK(MyNotify.count == 1 && MyNotify.last_value ==
+          "WindowHeat command failed: not stopped by the car (the heater is still on)", "heater still on -> failed");
+    delete v;
+}
+
+// A partial window heating start is noted only if the missing heater is still off kHeatNoteSecs (10 s)
+// after the start was confirmed: a heater that comes on a few seconds after the first cancels it, and so
+// does a new window heating command. The command itself ends as before and doesn't hold up the next one.
+void test_heat_partial_note_grace() {
+    printf("\ntest_heat_partial_note_grace\n");
+    using namespace bap::egolf;
+    const uint8_t F = FUNC_CLIMATE_STATE;
+
+    // Windscreen 3 s after the rear: no note.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&on);
+    inject_bap_status(v, F, kHeatRearNoClimate);  // confirmed, windscreen missing
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) {
+        if (i == 3) inject_bap_status(v, F, kHeatBothNoClimate);
+        call_ticker1(v, i);
+    }
+    CHECK(MyNotify.count == 0, "windscreen on 3 s after the rear -> no note");
+    delete v;
+
+    // Windscreen never comes on: the note after 10 s, not before.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&on);
+    inject_bap_status(v, F, kHeatRearNoClimate);
+    for (int i = 1; i <= 9; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "no note within the first 9 s");
+    call_ticker1(v, 10);
+    CHECK(MyNotify.count == 1 && MyNotify.last_type == "info" && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value == "Window heating on: rear window; not started by the car: front window",
+          "note after 10 s naming the window still off");
+    for (int i = 11; i <= 30; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 1, "the note goes out once");
+    delete v;
+
+    // A new window heating command within the 10 s drops the note.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+    arm_record(v, 0x06, 0x00);
+    inject_arm_echo(v);
+    v->IncomingFrameCan3(&on);
+    inject_bap_status(v, F, kHeatRearNoClimate);
+    for (int i = 1; i <= 4; i++) call_ticker1(v, i);  // the start has ended
+    CHECK(v->test_batctrl().WindowHeat(false, kBothWindows), "stop accepted within the 10 s");
+    for (int i = 5; i <= 15; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "new window heating command -> old note dropped");
+    delete v;
+
+    // The heating that started stops within the 10 s (the car cut it, an abort, its own controls): the
+    // note goes out at once (next tick) instead of being lost.
+    const std::vector<uint8_t> frontOnly = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbc, 0x10};
+    struct Stop { const std::vector<uint8_t>* start; std::vector<uint8_t> cs; const char* text; const char* what; };
+    const Stop stops[] = {
+        {&kHeatRearNoClimate, {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbb, 0x00},
+         "Window heating on: rear window; not started by the car: front window",
+         "rear stopped (heater idle) at 5 s -> note sent at once"},
+        {&kHeatRearNoClimate, {0x00, 0x00, 0x00, 0x0a, 0x00, 0xba, 0x00},
+         "Window heating on: rear window; not started by the car: front window",
+         "heater aborted (battery low) at 5 s -> note sent at once"},
+        {&frontOnly, {0x00, 0x00, 0x00, 0x0a, 0x00, 0xbb, 0x00},
+         "Window heating on: front window; not started by the car: rear window",
+         "only the windscreen started, cut after 5 s -> note names the rear"},
+    };
+    for (const Stop& c : stops) {
+        g_metrics = MetricStore{};
+        MyNotify = OvmsNotify{};
+        v = new OvmsVehicleVWeGolf();
+        on = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+        CHECK(v->test_batctrl().WindowHeat(true, kBothWindows), "both-window start accepted");
+        arm_record(v, 0x06, 0x00);
+        inject_arm_echo(v);
+        v->IncomingFrameCan3(&on);
+        inject_bap_status(v, F, *c.start);
+        for (int i = 1; i <= 4; i++) call_ticker1(v, i);
+        inject_bap_status(v, F, c.cs);
+        call_ticker1(v, 5);
+        CHECK(MyNotify.count == 1 && MyNotify.last_type == "info" && MyNotify.last_value == c.text, c.what);
+        for (int i = 6; i <= 12; i++) call_ticker1(v, i);
+        CHECK(MyNotify.count == 1, "the note goes out once");
+        delete v;
+    }
+}
+
+// A start for heaters that already run, by a ClimateState received since the command began (the wake
+// GetAll), finishes at once with no arm and no trigger, as the OCU does. A ClimateState from before the
+// command is not used, and a start for more heaters than run goes out as usual.
+void test_heat_start_already_running() {
+    printf("\ntest_heat_start_already_running\n");
+    using namespace bap::egolf;
+    const uint8_t F = FUNC_CLIMATE_STATE;
+    struct Case { uint8_t windows; bool csAfterBegin; bool skipped; const char* what; };
+    const Case cases[] = {
+        {PO2_WINDOW_HEATER_REAR, true,  true,  "rear already running (status since the start) -> nothing sent"},
+        {PO2_WINDOW_HEATER_REAR, false, false, "rear running, status only from before the command -> start sent"},
+        {kBothWindows,           true,  false, "both requested, only the rear runs -> start sent"},
+    };
+    for (const Case& c : cases) {
+        g_metrics = MetricStore{};
+        MyNotify = OvmsNotify{};
+        auto* v = new OvmsVehicleVWeGolf();
+        if (!c.csAfterBegin) inject_bap_status(v, F, kHeatRearNoClimate);
+        CHECK(v->test_batctrl().WindowHeat(true, c.windows), "start accepted");
+        advance_to_profile_phase(v);
+        if (c.csAfterBegin) inject_bap_status(v, F, kHeatRearNoClimate);  // the wake GetAll
+        kcan(v)->tx_log.clear();
+        inject_bap_status(v, FUNC_PROFILES_ARRAY, make_profile0_array_op2(0x06, 0x00));
+        const bool armed = !arm_write_body(kcan(v)).empty();
+        if (armed) inject_arm_echo(v);
+        const bool sent = armed || count_triggers(kcan(v), 1) > 0;
+        CHECK(sent == !c.skipped, c.what);
+        if (c.skipped) {
+            for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+            CHECK(MyNotify.count == 0, "already running: done, no notification");
+        }
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command handling: one command at a time, trigger sent once, reply waits, armed-profile logging
+// ---------------------------------------------------------------------------
+
+// One command at a time: a remote command is refused while another is in flight, also in the last
+// seconds after its result (CP_DONE) until the outcome is published, and accepted again after that.
+void test_busy_guard() {
+    printf("\ntest_busy_guard\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    CHECK(v->CommandClimateControl(true) == Success, "climate ON accepted");
+    advance_to_profile_phase(v);
+    CHECK(v->CommandClimateControl(false) == Fail, "climate OFF refused while ON is in flight");
+    CHECK(MyNotify.count == 1 && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value.find("refused") != std::string::npos, "refusal notifies on xvg.climate");
+    CHECK(!v->test_batctrl().WindowHeat(true, kBothWindows) && MyNotify.last_subtype == "xvg.climate",
+          "window heating refused while climate is in flight, notifies on xvg.climate");
+    CHECK(v->CommandStartCharge() == Fail, "charge refused while climate is in flight");
+    CHECK(v->CommandSetChargeCurrent(10) == Fail, "charge current refused while climate is in flight");
+    CHECK(MyNotify.last_subtype == "xvg.charge", "charge refusals notify on xvg.charge");
+    // The same command again (e.g. the scheduled climate restart, every 10 s while v.e.hvac is off) is
+    // accepted without an alert and without restarting the running one.
+    const int alerts = MyNotify.count;
+    CHECK(v->CommandClimateControl(true) == Success, "climate ON repeated while ON is in flight: accepted");
+    CHECK(MyNotify.count == alerts, "the repeat raises no alert");
+
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // skip -> trigger
+    auto echo = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    v->IncomingFrameCan3(&echo);  // confirmed -> CP_DONE
+    const int before = MyNotify.count;
+    CHECK(v->CommandClimateControl(true) == Success && MyNotify.count == before,
+          "a repeat of the confirmed climate ON: Success, no alert");
+    CHECK(v->CommandStartCharge() == Fail, "still refused right after the confirmation (CP_DONE)");
+    CHECK(MyNotify.last_value == "Charge refused: a Climate command is still finishing — try again in a few seconds",
+          "CP_DONE refusal says 'still finishing'");
+    StandardMetrics.ms_v_env_hvac->SetValue(true);
+    CHECK(v->CommandStopCharge() == Fail &&
+          MyNotify.last_value == "Can't stop charging while climate is on — stop climate first",
+          "charge stop with climate on: the climate reason comes first, not 'still finishing'");
+    StandardMetrics.ms_v_env_hvac->SetValue(false);
+    for (uint32_t i = 1; i <= 3; i++) call_ticker1(v, i);
+    CHECK(v->CommandStartCharge() == Success, "accepted once the climate command has finished");
+    delete v;
+
+    // A rejected command's failure alert is published by the next tick; a command arriving before
+    // that is refused instead of overwriting the failed one's state, so the alert is not lost.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandStartCharge();
+    advance_to_profile_phase(v);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // arm
+    inject_arm_echo(v);                                                                // -> trigger
+    auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58});  // OP_ERROR, func 0x18 -> CP_DONE
+    v->IncomingFrameCan3(&err);
+    CHECK(v->CommandClimateControl(true) == Fail, "climate refused while the rejected charge is finishing");
+    CHECK(v->CommandStartCharge() == Fail, "a repeat of the rejected charge is refused too, not Success");
+    CHECK(MyNotify.last_value == "Charge refused: a Charge command is still finishing — try again in a few seconds",
+          "the repeat's refusal says 'still finishing'");
+    for (uint32_t i = 1; i <= 3; i++) call_ticker1(v, i);
+    CHECK(MyNotify.last_subtype == "xvg.charge" &&
+          MyNotify.last_value == "Charge command failed: rejected by the battery control unit",
+          "the rejected charge's failure alert is still sent");
+    delete v;
+}
+
+// Number of OperationMode triggers "29 58 00 <flag>" sent on the command id (flag 1 START, 0 STOP).
+static int count_triggers(canbus* bus, uint8_t flag) {
+    int n = 0;
+    for (auto& f : ext_frames(bus, BAP_CMD_ID))
+        if (f.len == 4 && f.data[0] == 0x29 && f.data[1] == 0x58 && f.data[3] == flag) n++;
+    return n;
+}
+
+// Fresh vehicle with a climate command up to its trigger: profile 0 read as charge (0x01), so the arm
+// writes, then the arm echo releases the trigger (CP_CONFIRM). Metrics and notifications are reset.
+static OvmsVehicleVWeGolf* climate_to_confirm(bool on) {
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    CHECK(v->CommandClimateControl(on) == Success, on ? "climate ON accepted" : "climate OFF accepted");
+    advance_to_profile_phase(v);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));  // arm write
+    inject_arm_echo(v);
+    return v;
+}
+
+// The START trigger goes out once, as the OCU sends it: while the BCU reports Processing (39 58, every
+// 300 ms on-car) it is not re-sent; only when nothing is heard for the backstop time (a lost frame) is
+// it re-fired. A command that runs out of time while still Processing says so in its notification.
+void test_processing_holds_retry() {
+    printf("\ntest_processing_holds_retry\n");
+    auto* v = climate_to_confirm(true);
+    auto processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    auto result_on  = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
+    CHECK(count_triggers(kcan(v), 1) == 1, "one START trigger after the arm echo");
+    for (int i = 1; i <= 8; i++) {
+        v->IncomingFrameCan3(&processing);
+        call_ticker1(v, i);
+    }
+    CHECK(count_triggers(kcan(v), 1) == 1, "8 s of Processing -> still one START trigger");
+    call_ticker1(v, 9);
+    call_ticker1(v, 10);
+    CHECK(count_triggers(kcan(v), 1) == 2, "Processing stops for 2 s -> trigger re-sent (lost-reply backstop)");
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&result_on);
+    for (int i = 11; i <= VWEGOLF_BATCTRL_WAKE_SECS + 11; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "49 58 01: confirmed with no notification");
+    delete v;
+
+    // Still Processing when the wake window ends: one trigger, and the notification says so.
+    v = climate_to_confirm(false);
+    processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) {
+        v->IncomingFrameCan3(&processing);
+        call_ticker1(v, i);
+    }
+    CHECK(count_triggers(kcan(v), 0) == 1, "STOP trigger sent once while Processing");
+    CHECK(MyNotify.count == 1 && MyNotify.last_value.find("still processing") != std::string::npos,
+          "timeout while Processing -> 'the car was still processing it'");
+    delete v;
+}
+
+// Number of arm-write telegrams (segmented "80 <len> 29 59" starts) on the command id.
+static int arm_writes(canbus* bus) {
+    int n = 0;
+    for (auto& f : ext_frames(bus, BAP_CMD_ID))
+        if (f.len >= 4 && f.data[0] == 0x80 && f.data[2] == 0x29 && f.data[3] == 0x59) n++;
+    return n;
+}
+
+// The arm ack took up to 1.35 s on-car; the backstop must not re-arm before ~2 s (ticks are whole
+// seconds, so the first one can land right after the write), but still re-arms if the ack is lost.
+void test_arm_echo_wait() {
+    printf("\ntest_arm_echo_wait\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    v->CommandClimateControl(true);
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));  // write -> ARM_WAIT
+    CHECK(arm_writes(kcan(v)) == 1, "one arm write");
+    call_ticker1(v, 1);
+    call_ticker1(v, 2);
+    CHECK(arm_writes(kcan(v)) == 1, "no re-arm after 2 ticks (ack may take ~1.4 s)");
+    call_ticker1(v, 3);
+    CHECK(arm_writes(kcan(v)) == 2, "ack lost: re-arm after 3 ticks");
+    CHECK(!sent_trigger(kcan(v)), "still no trigger without the ack");
+    inject_arm_echo(v);
+    CHECK(sent_trigger(kcan(v)), "the ack releases the trigger");
+    delete v;
+}
+
+// Number of profile GetArray requests ("80 04 19 59 ..", first frame) sent on the command id.
+static int profile_gets(canbus* bus) {
+    int n = 0;
+    for (auto& f : ext_frames(bus, BAP_CMD_ID))
+        if (f.len >= 4 && f.data[0] == 0x80 && f.data[1] == 0x04 && f.data[2] == 0x19 && f.data[3] == 0x59) n++;
+    return n;
+}
+
+// The profile 0 read reply took 1.85 s on-car and the 2 s backstop re-sent the GET under
+// it; the read now waits 3 ticks like the arm ack, and a lost reply is still re-requested.
+void test_profile_read_wait() {
+    printf("\ntest_profile_read_wait\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    v->CommandClimateControl(true);
+    advance_to_profile_phase(v);
+    CHECK(profile_gets(kcan(v)) == 1, "one profile GET after the handshake ack");
+    call_ticker1(v, 1);
+    call_ticker1(v, 2);
+    CHECK(profile_gets(kcan(v)) == 1, "no second GET after 2 ticks (reply may take ~1.9 s)");
+    call_ticker1(v, 3);
+    CHECK(profile_gets(kcan(v)) == 2, "reply lost: GET re-sent after 3 ticks");
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));
+    CHECK(arm_writes(kcan(v)) == 1, "the reply drives the arm");
+    delete v;
+}
+
+// The armed-profile log check compares only the BCU's answer to our write (addressed to OVMS, SET flag
+// 0x80): a read reply -- another client's (id 1) or a late one to our own GET -- can still show the
+// profile from before the write (seen on the car) and must not warn.
+void test_armed_profile_log_own_id_only() {
+    printf("\ntest_armed_profile_log_own_id_only\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+    v->CommandClimateControl(true);
+    advance_to_profile_phase(v);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));  // write 0x01 -> 0x06
+    int before = g_log_warnings;
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01, 0x11));  // id 1, old op
+    CHECK(g_log_warnings == before, "id 1 report with the old op: no warning");
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01, 0x32));  // own GET reply, old op
+    CHECK(g_log_warnings == before, "late own read reply with the old op: no warning");
+    CHECK(!sent_trigger(kcan(v)), "read replies don't release the trigger");
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06, 0xb3));  // answer to the write
+    CHECK(g_log_warnings == before, "answer to the write with the armed op: no warning");
+    delete v;
+
+    // The answer to our write shows another op: warning.
+    g_metrics = MetricStore{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandClimateControl(true);
+    advance_to_profile_phase(v);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));  // write 0x01 -> 0x06
+    before = g_log_warnings;
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01, 0xb4));
+    CHECK(g_log_warnings == before + 1, "answer to the write with another op: warning");
+    delete v;
+}
+
+// A BAP error while no command is running (a late answer, or one to another client's request) is ignored:
+// it must not leave the controller busy, which nothing would reset.
+void test_error_while_idle_ignored() {
+    printf("\ntest_error_while_idle_ignored\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58, 0x42});  // OP_ERROR, func 0x18, code 0x42
+    v->IncomingFrameCan3(&err);
+    for (uint32_t i = 1; i <= 3; i++) call_ticker1(v, i);
+    CHECK(v->CommandClimateControl(true) == Success, "climate accepted after an error while idle");
+    CHECK(MyNotify.count == 0, "no refusal alert");
+    delete v;
+}
+
+// Climate OFF stops the scheduled climate restart (as the base OvmsVehicle::CommandClimateControl does),
+// also when the OFF itself is refused as busy; ON leaves it alone.
+void test_climate_off_stops_scheduled_restart() {
+    printf("\ntest_climate_off_stops_scheduled_restart\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    v->m_climate_restart = true;
+    v->m_climate_restart_ticker = 20;
+    CHECK(v->CommandClimateControl(true) == Success, "climate ON accepted");
+    CHECK(v->m_climate_restart && v->m_climate_restart_ticker == 20, "ON keeps the scheduled restart");
+    CHECK(v->CommandClimateControl(false) == Fail, "OFF refused while ON is in flight");
+    CHECK(!v->m_climate_restart && v->m_climate_restart_ticker == 0, "OFF stops the scheduled restart anyway");
+    delete v;
+}
+
+// The Result (49 58) ends the Processing, also when it does not match the request: a timeout after it is
+// not reported as "still processing".
+void test_result_clears_processing() {
+    printf("\ntest_result_clears_processing\n");
+    auto* v = climate_to_confirm(true);
+    auto processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    auto result_off = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    v->IncomingFrameCan3(&processing);
+    v->IncomingFrameCan3(&result_off);  // START answered 00: no confirm
+    for (int i = 1; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 1 && MyNotify.last_value.find("still processing") == std::string::npos,
+          "failure after a Result is not reported as 'still processing'");
+    delete v;
+
+    // Processing that stops (its Result lost on the bus): the backstop re-sends the trigger and the
+    // timeout is not reported as "still processing" either.
+    v = climate_to_confirm(true);
+    processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    for (int i = 1; i <= 4; i++) {
+        v->IncomingFrameCan3(&processing);
+        call_ticker1(v, i);
+    }
+    for (int i = 5; i <= VWEGOLF_BATCTRL_WAKE_SECS + 5; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 1 && MyNotify.last_value.find("still processing") == std::string::npos,
+          "Processing stopped long before the timeout: not reported as 'still processing'");
+    delete v;
+}
+
+// A charge current change without a running charge waits for its write echo (49 59 bx, up to 1.35 s
+// on-car) in CP_CONFIRM: re-written only after 3 ticks. A 39 58 there (another client's trigger) does
+// not hold that backstop.
+void test_write_echo_wait() {
+    printf("\ntest_write_echo_wait\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+    CHECK(v->CommandSetChargeCurrent(10) == Success, "charge current accepted");
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));  // write -> CP_CONFIRM
+    CHECK(arm_writes(kcan(v)) == 1, "one profile write");
+    auto processing = make_kcan_frame(v, BAP_STS_ID, {0x39, 0x58, 0x00});
+    for (uint32_t i = 1; i <= 2; i++) {
+        v->IncomingFrameCan3(&processing);
+        call_ticker1(v, i);
+    }
+    CHECK(arm_writes(kcan(v)) == 1, "no re-write after 2 ticks (echo may take ~1.4 s)");
+    v->IncomingFrameCan3(&processing);
+    call_ticker1(v, 3);
+    CHECK(arm_writes(kcan(v)) == 2, "echo lost: re-written after 3 ticks, a foreign 39 58 does not hold it");
+    delete v;
+}
+
+// The arm echo is a bare ack; a pos-0 record reported during the command is only logged, never gates
+// the trigger. Compact RA6 records decode, but are never used as the arm base.
+void test_ra6_and_echo_logging() {
+    printf("\ntest_ra6_and_echo_logging\n");
+    using namespace bap::egolf;
+
+    // RA6 record for pos 0 as another client would see it: lead 0x21 = client id 2 (OCU), flags 0x46 =
+    // PosTransmit + RA6, one element: pos 0, op 0x04, op2 0x03, 32 A, target 0.
+    const std::vector<uint8_t> ra6 = {0x21, 0x01, 0x46, 0x00, 0x01, 0x00, 0x04, 0x03, 0x20, 0x00};
+    Profile profs[2];
+    ArrayResult ares;
+    size_t n = decodeProfileArray(ra6.data(), (uint16_t)ra6.size(), profs, 2, &ares);
+    CHECK(n == 1 && ares.complete && ares.recordAddr == 6, "RA6 array decodes one record, type reported");
+    CHECK(n == 1 && profs[0].position == 0 && profs[0].operation == 0x04 &&
+          profs[0].operation2 == 0x03 && profs[0].maxCurrent == 0x20, "RA6 fields: op / op2 / current");
+    // Other record types (here RA1) are not modeled: reported malformed, never read with the RA0 layout.
+    std::vector<uint8_t> ra1 = make_profile0_array(0x06, 0x21);
+    ra1[2] = (uint8_t)((ra1[2] & 0xF0) | 0x01);
+    n = decodeProfileArray(ra1.data(), (uint16_t)ra1.size(), profs, 2, &ares);
+    CHECK(n == 0 && ares.malformed, "RA1 array: malformed, nothing decoded");
+
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+    v->CommandClimateControl(true);
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    // An own-id RA6 reply in the read phase must not arm anything.
+    std::vector<uint8_t> ownRa6 = ra6;
+    ownRa6[0] = 0x31;
+    inject_bap_status(v, FUNC_PROFILES_ARRAY, ownRa6);
+    CHECK(arm_write_body(kcan(v)).empty() && !sent_trigger(kcan(v)), "compact record is never the arm base");
+    inject_bap_status(v, FUNC_PROFILES_ARRAY, make_profile0_array(0x01));
+    CHECK(!arm_write_body(kcan(v)).empty(), "the full RA0 record then arms");
+    // A record reported while waiting for the echo (OCU id, RA6) is logged only: still no trigger.
+    inject_bap_status(v, FUNC_PROFILES_ARRAY, ra6);
+    CHECK(!sent_trigger(kcan(v)), "a reported record does not release the trigger");
+    inject_arm_echo(v);
+    CHECK(sent_trigger(kcan(v)), "the arm echo does");
+    delete v;
+}
+
+// RA0 [7..11] re-modeled (u16 duration, u16 range, packed unit / setup): decode -> encode stays
+// byte-identical, so the read-modify-write is unaffected.
+void test_profile_widths_roundtrip() {
+    printf("\ntest_profile_widths_roundtrip\n");
+    using namespace bap::egolf;
+    std::vector<uint8_t> body = make_profile0_array(0x06);
+    body[6 + 7] = 0x34; body[6 + 8] = 0x12;   // duration 0x1234
+    body[6 + 9] = 0x78; body[6 + 10] = 0x56;  // range 0x5678
+    body[6 + 11] = 0x21;                      // unit 2, setup 1
+    Profile p[1];
+    CHECK(decodeProfileArray(body.data(), (uint16_t)body.size(), p, 1) == 1, "profile decodes");
+    CHECK(p[0].targetChargeDuration == 0x1234 && p[0].targetChargeRange == 0x5678 && p[0].unitRange == 2 &&
+          p[0].rangeCalculationSetup == 1, "duration u16 [7-8], range u16 [9-10], [11] nibbles");
+    uint8_t out[64];
+    size_t len = encodeProfile(out, sizeof(out), p[0]);
+    CHECK(len == body.size() - 6 && memcmp(out, body.data() + 6, len) == 0, "encode is byte-identical");
+}
+
 // ClimateState bytes 1-4 / heater state and ChargeState byte 8.
 void test_status_extra_fields() {
     printf("\ntest_status_extra_fields\n");
@@ -1711,6 +2611,8 @@ void test_status_extra_fields() {
     CHECK(strcmp(s, "immediately") == 0, "start reason 5 = immediately (seen on the car)");
     chargeStartReasonName(3, s, sizeof(s));
     CHECK(strcmp(s, "timer 3") == 0, "start reason 3 = timer 3 (seen on the car)");
+    chargeStartReasonName(0, s, sizeof(s));
+    CHECK(strcmp(s, "none") == 0, "start reason 0 = none (no charge started)");
     chargeStartReasonName(6, s, sizeof(s));
     CHECK(strcmp(s, "push button") == 0, "start reason 6 = push button (not seen on a car yet)");
     chargeStateName(CHS_COMPLETED, s, sizeof(s));
@@ -1741,6 +2643,107 @@ void test_status_extra_fields() {
     tick_secs(v, 20);
     CHECK(MyNotify.count == 1, "heater state running -> ignition on: no notification");
     CHECK(!bool_metric("xvg.v.env.heated_rear_window"), "rear window metric clears with the bit");
+    delete v;
+}
+
+// FCAN (can2) charging fallback: used only while KCAN sleeps, passive only
+// ---------------------------------------------------------------------------
+
+// Frame a BCU telegram as a heartbeat and feed it on FCAN (IncomingFrameCan2).
+static void inject_fcan_bap(OvmsVehicleVWeGolf* v, uint8_t func, const std::vector<uint8_t>& body) {
+    auto sink = [&](const uint8_t* frame, uint8_t dlc) -> bool {
+        CAN_frame_t f{};
+        f.MsgID = BAP_STS_ID;
+        f.origin = v->m_can2;
+        f.FIR.B.DLC = dlc;
+        for (uint8_t i = 0; i < dlc; i++) f.data.u8[i] = frame[i];
+        v->IncomingFrameCan2(&f);
+        return true;
+    };
+    bap::sendElement(sink, bap::OP_HEARTBEAT, bap::egolf::kLsg, func, body.data(),
+                     static_cast<uint16_t>(body.size()));
+}
+
+static void fcan_frame(OvmsVehicleVWeGolf* v, uint32_t id, std::initializer_list<uint8_t> bytes) {
+    CAN_frame_t f = make_kcan_frame(v, id, bytes);
+    f.origin = v->m_can2;
+    v->IncomingFrameCan2(&f);
+}
+
+void test_fcan_charging_fallback() {
+    printf("\ntest_fcan_charging_fallback\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    // Recorded on FCAN while AC charging with KCAN asleep.
+    const std::initializer_list<uint8_t> charging594 = {0x00, 0xf0, 0x21, 0xe3, 0x01, 0x34, 0x30, 0x0e};
+    const std::initializer_list<uint8_t> soc131      = {0x00, 0x00, 0x00, 0x98, 0x00, 0x00, 0xd0, 0xff};
+
+    // KCAN awake: FCAN is ignored (KCAN carries the same frames).
+    auto kcan_frame = make_kcan_frame(v, 0x5EA, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    v->IncomingFrameCan3(&kcan_frame);
+    fcan_frame(v, 0x594, charging594);
+    inject_fcan_bap(v, bap::egolf::FUNC_PLUG_STATE, {0x1f, 0x11});
+    CHECK(!StandardMetrics.ms_v_charge_inprogress->AsBool(), "KCAN awake: FCAN 0x594 ignored");
+    CHECK(str_metric("xvg.v.c.plug.state") == "no data", "KCAN awake: FCAN BCU status ignored");
+
+    // KCAN asleep (> 10 s without a KCAN frame): the FCAN charging set is decoded.
+    for (int i = 0; i <= 10; i++) call_ticker1(v, i);
+    fcan_frame(v, 0x594, charging594);
+    fcan_frame(v, 0x131, soc131);
+    CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "KCAN asleep: FCAN 0x594 -> charging");
+    CHECK(StandardMetrics.ms_v_bat_soc->AsFloat() == 76.0f, "KCAN asleep: FCAN 0x131 -> SOC 76 %");
+    inject_fcan_bap(v, bap::egolf::FUNC_PLUG_STATE, {0x1f, 0x11});
+    inject_fcan_bap(v, bap::egolf::FUNC_CHARGE_STATE, {0x12, 0x4c, 0x9b, 0x00, 0xff, 0xff, 0x00, 0xff, 0x11});
+    CHECK(str_metric("xvg.v.c.plug.state") == "plugged" && str_metric("xvg.v.c.bcu.state") == "running" &&
+          g_metrics.numbers["xvg.v.c.bcu.remaining"] == 155, "KCAN asleep: FCAN BCU status decoded");
+    fcan_frame(v, 0x5F5, {0xdb, 0x00, 0x70, 0x80, 0x14, 0x83, 0x88, 0x14});
+    CHECK(StandardMetrics.ms_v_bat_range_est->AsFloat() == 0, "FCAN ids outside the set are ignored");
+
+    // The BCU keeps reporting on FCAN: the climate state holds (no flapping to "no data").
+    bool flapped = false;
+    for (int i = 0; i < 40; i++) {
+        if (i % 13 == 0) inject_fcan_bap(v, bap::egolf::FUNC_CLIMATE_STATE, kCsIdle);
+        call_ticker1(v, 100 + i);
+        if (str_metric("xvg.v.env.climate.state") != "idle") flapped = true;
+    }
+    CHECK(!flapped, "FCAN ClimateState every 13 s: climate state stays 'idle' while KCAN sleeps");
+
+    // FCAN never drives the command path: a climate command waiting in CP_WAKE gets no handshake
+    // from an FCAN BCU frame (a KCAN one would send "19 42" / "19 41").
+    v->CommandClimateControl(true);
+    kcan(v)->tx_log.clear();
+    inject_fcan_bap(v, bap::egolf::FUNC_CHARGE_STATE, {0x12, 0x4c, 0x9a, 0x00, 0xff, 0xff, 0x00, 0xff, 0x11});
+    CHECK(ext_frames(kcan(v), BAP_CMD_ID).empty(), "FCAN BCU frame: no handshake / command TX");
+
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
+// The FCAN reassembler gets the receive time too: a continuation more than 500 ms after the previous
+// frame drops the message (the KCAN-idle gate and RX overflows can cut FCAN telegrams), so a stale
+// start frame can't be completed by another telegram's continuation.
+void test_fcan_reassembler_timeout() {
+    printf("\ntest_fcan_reassembler_timeout\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto feed = [&](uint32_t ms, std::initializer_list<uint8_t> bytes) {
+        g_tick_count = ms;  // mock: 1 tick = 1 ms
+        CAN_frame_t f = make_kcan_frame(v, BAP_STS_ID, bytes);
+        f.origin = v->m_can2;
+        v->IncomingFrameCan2(&f);
+    };
+    // KCAN asleep (> 10 s without a KCAN frame): FCAN feeds the status. ClimateState running.
+    for (int i = 0; i <= 10; i++) call_ticker1(v, i);
+    feed(20000, {0x80, 0x07, 0x39, 0x52, 0x11, 0x00, 0x00, 0x0a});
+    feed(21000, {0xc0, 0x00, 0xcb, 0x00});
+    CHECK(str_metric("xvg.v.env.climate.state") == "no data", "continuation 1 s late -> dropped");
+    feed(22000, {0x80, 0x07, 0x39, 0x52, 0x11, 0x00, 0x00, 0x0a});
+    feed(22050, {0xc0, 0x00, 0xcb, 0x00});
+    CHECK(str_metric("xvg.v.env.climate.state") == "running", "continuation 50 ms later -> running");
+
+    g_tick_count = 0;
     delete v;
 }
 
@@ -2065,6 +3068,28 @@ void test_timer_state_plain_get() {
 
 // ---------------------------------------------------------------------------
 
+// TimerState writes carry only the timer 1-3 bits: the e-Golf has three departure timers.
+void test_timer_mask_write_3_timers() {
+    printf("\ntest_timer_mask_write_3_timers\n");
+    uint8_t body[2];
+    CHECK(bap::egolf::encodeTimerState(body, sizeof(body), 0x0F) == 2 && body[0] == 0x07 && body[1] == 0x00,
+          "enable mask 0x0F is written as 0x07");
+
+    // A bit 3 in the car's mask is not written, and the echo is compared on the written bits only.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    CHECK(v->test_batctrl().EnableTimer(2, true), "EnableTimer(2, on) accepted");
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x09, 0x00});
+    CHECK(timer_mask_written(kcan(v)) == 0x03, "0x09 | slot-2 bit, written as 0x03");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x0B, 0x00});
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY,
+          "echo 0x0B (bit 3 still reported) confirms the write");
+    delete v;
+}
+
 void test_bat_ctrl_all() {
     test_climate_command_kicks_nm_wake();
     test_climate_ticks_wait_for_bcu();
@@ -2092,6 +3117,7 @@ void test_bat_ctrl_all() {
     test_arm_hard_caps_max_current();
     test_arm_skips_write_when_op_matches();
     test_error_aborts_no_retry_no_confirm();
+    test_error_code_named();
     test_profile_read_populates_metrics();
     // read-only profile list (xvg charge profile list)
     test_list_profiles_readonly();
@@ -2110,7 +3136,19 @@ void test_bat_ctrl_all() {
     test_climate_power_reduction();
     test_status_from_getall_and_sleep();
     test_status_getall_older_than_status();
+    // OCU-style arming: climate and window heating as separate sequences
+    test_climate_arm_clears_window_bits();
+    test_window_heat_sequence();
+    test_window_heat_single();
+    test_heat_confirm_from_climate_state();
+    test_heat_partial_note_grace();
+    test_heat_start_already_running();
+    test_start_refused();
+    test_heat_stop_when_idle();
     test_status_extra_fields();
+    // FCAN (can2) charging fallback
+    test_fcan_charging_fallback();
+    test_fcan_reassembler_timeout();
     test_set_profile_hard_caps_current();
     test_set_profile_truncated_name_aborts();
     test_set_profile_guards();
@@ -2120,4 +3158,17 @@ void test_bat_ctrl_all() {
     test_timer_enable_disable_rmw();
     test_timer_set_uses_cache();
     test_timer_state_plain_get();
+    test_timer_mask_write_3_timers();
+    // command handling: one command at a time, trigger once, reply waits, armed-profile logging
+    test_busy_guard();
+    test_processing_holds_retry();
+    test_arm_echo_wait();
+    test_profile_read_wait();
+    test_ra6_and_echo_logging();
+    test_profile_widths_roundtrip();
+    test_result_clears_processing();
+    test_write_echo_wait();
+    test_climate_off_stops_scheduled_restart();
+    test_armed_profile_log_own_id_only();
+    test_error_while_idle_ignored();
 }

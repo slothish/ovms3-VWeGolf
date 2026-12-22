@@ -66,8 +66,8 @@ void test_soc_0x131() {
     delete v;
 }
 
-// v.e.locked from 0x583 d[7] (0x80 locked / 0x40 unlocked). Frames are real KCAN captures
-// (2026-11-12 / 2026-11-20); d[2] is the lock-state value that the old decode read bit 1 of.
+// v.e.locked from 0x583 d[7] (0x80 locked / 0x40 unlocked). Frames are recorded on the
+// car; d[2] is the lock-state value that the old decode read bit 1 of.
 // v.e.locked also needs every door locked: the front doors report theirs in 0x3D0 / 0x3D1 (fed
 // first, locked), the rear doors in 0x583 d[6] (0x57 = both locked).
 void test_lock_0x583() {
@@ -116,8 +116,7 @@ void test_lock_0x583() {
 }
 
 // Car locked from inside, then one door unlocked by pulling its inside handle: only that door's lock
-// bit clears, 0x583 d[7] stays 0x80 (locked) and d[2] goes 0x05 -> 0x04. Real KCAN frames, LHD car,
-// 2026-11-22 (capture unlock-modes).
+// bit clears, 0x583 d[7] stays 0x80 (locked) and d[2] goes 0x05 -> 0x04. Real KCAN frames, LHD car.
 void test_lock_inside_handle() {
     printf("\ntest_lock_inside_handle\n");
     auto* v = make_vehicle();
@@ -162,9 +161,9 @@ void test_lock_inside_handle() {
     delete v;
 }
 
-// Body signals: windows, per-door locks, bonnet, side lights, steering side. Frames are real KCAN
-// captures (2026-11-12 / 2026-11-20, LHD car) except the RHD 0x32A value, which comes from the OEM OCU
-// firmware and has not been seen on a car.
+// Body signals: windows, per-door locks, bonnet, side lights, steering side. Frames are recorded on
+// an LHD car, except the RHD 0x32A value, which comes from the OEM OCU firmware (RHD was confirmed on
+// a car from its metrics; the frame itself was not recorded).
 static double num(const char* name) { return g_metrics.numbers[name]; }
 
 void test_body_signals() {
@@ -204,7 +203,7 @@ void test_body_signals() {
           "all unlocked, rear driver side door open -> rr unlocked, v.d.rl open");
 
     // Bonnet: d[3] bit 7 is the switch; d[4] bit 0 follows 10 s later and stayed set after closing with
-    // the ignition off (body-check, 2026-11-20).
+    // the ignition off (seen on the car).
     feed(0x65A, {0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x3c, 0x00});  // release pulled: popped open
     CHECK(num("ms_v_door_hood") == 1, "bonnet released -> v.d.hood open at once");
     feed(0x65A, {0x00, 0x00, 0x00, 0x88, 0x01, 0x00, 0x3c, 0x00});  // 10 s later: d[4] bit 0 too
@@ -306,6 +305,99 @@ void test_charging12v() {
     CHECK(StandardMetrics.ms_v_env_charging12v->AsBool(), "HV active again -> true");
     for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS + 1; i++) tick();                // KCAN goes silent
     CHECK(!StandardMetrics.ms_v_env_charging12v->AsBool(), "KCAN idle -> charging12v false");
+
+    delete v;
+}
+
+// Car-state model (xvg.v.state, v.e.aux12v, poll state): passive evidence only. CHARGING / ON need their
+// evidence for VWEGOLF_STATE_ENTRY_SECS; leaving them and every other change is immediate; a charging
+// flag left set after both buses went quiet must not keep CHARGING.
+void test_car_state() {
+    printf("\ntest_car_state\n");
+    auto* v = make_vehicle();
+    const CAN_frame_t kl15_on  = make_frame(0x3C0, {0x00, 0x00, 0x03, 0x00});  // KL_S + KL_15
+    const CAN_frame_t kl15_off = make_frame(0x3C0, {0x00, 0x00, 0x00, 0x00});
+    const CAN_frame_t chg_on   = make_frame(0x594, {0x00, 0xF0, 0x21, 0xA3, 0x06, 0x34, 0x30, 0x0D});
+    const CAN_frame_t chg_off  = make_frame(0x594, {0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x0D});
+    // n seconds: optionally one frame on KCAN and / or FCAN, then Ticker1.
+    auto sec = [v](const CAN_frame_t* kcan, const CAN_frame_t* fcan, int n = 1) {
+        for (int i = 0; i < n; i++) {
+            if (kcan) { CAN_frame_t f = *kcan; v->IncomingFrameCan3(&f); }
+            if (fcan) { CAN_frame_t f = *fcan; v->IncomingFrameCan2(&f); }
+            static_cast<OvmsVehicle*>(v)->Ticker1(1);
+        }
+    };
+    auto state  = []() { return g_metrics.strings["xvg.v.state"]; };
+    auto reason = []() { return g_metrics.strings["xvg.v.state.reason"]; };
+    auto aux    = []() { return StandardMetrics.ms_v_env_aux12v->AsBool(); };
+    auto poll   = [v]() { return static_cast<OvmsVehicle*>(v)->m_poll_state; };
+
+    sec(nullptr, nullptr);
+    CHECK(state() == "off" && !aux() && poll() == VWEGOLF_OFF, "boot, both buses silent -> off, aux12v off");
+    CHECK(reason() == "KCAN and FCAN silent", "off reason");
+
+    sec(&kl15_off, nullptr);
+    CHECK(state() == "awake" && aux() && poll() == VWEGOLF_AWAKE, "KCAN frame -> awake at once, aux12v on");
+    CHECK(reason() == "KCAN active", "awake reason: KCAN");
+
+    sec(&kl15_on, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "awake" && poll() == VWEGOLF_AWAKE, "ignition on: still awake before the entry delay");
+    CHECK(reason() == "ignition on, pending", "pending reason while waiting");
+    sec(&kl15_on, nullptr);
+    CHECK(state() == "on" && poll() == VWEGOLF_ON && reason() == "ignition on", "ignition on for 30 s -> on");
+
+    sec(&kl15_off, nullptr);
+    CHECK(state() == "awake" && poll() == VWEGOLF_AWAKE, "ignition off -> awake at once");
+
+    sec(&kl15_on, nullptr, 20);
+    sec(&kl15_off, nullptr);
+    sec(&kl15_on, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "awake", "ignition off in between restarts the entry delay");
+    sec(&kl15_on, nullptr);
+    CHECK(state() == "on", "... then on after a full entry delay");
+
+    // The tick after the last frame already counts as the first idle second (m_bus_idle_ticks).
+    sec(&kl15_off, nullptr);
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS - 2);
+    CHECK(state() == "awake", "KCAN silent for less than the bus timeout -> still awake");
+    sec(nullptr, nullptr);
+    CHECK(state() == "off" && !aux() && poll() == VWEGOLF_OFF, "KCAN silent for the bus timeout -> off");
+
+    // AC charging with KCAN asleep: FCAN carries 0x594.
+    sec(nullptr, &chg_on);
+    CHECK(state() == "awake" && reason() == "charging, FCAN (KCAN asleep), pending",
+          "FCAN charging frame -> awake, charging pending");
+    sec(nullptr, &chg_on, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "charging" && poll() == VWEGOLF_CHARGING && reason() == "charging, FCAN (KCAN asleep)",
+          "charging for 30 s -> charging (from FCAN)");
+    sec(nullptr, &chg_off);
+    CHECK(state() == "awake" && reason() == "FCAN active (KCAN asleep)", "charge end -> awake at once");
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(state() == "off", "FCAN silent -> off");
+
+    // A charge that stops with both buses going quiet leaves the charging flag set (CCS design).
+    sec(nullptr, &chg_on, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(state() == "charging", "charging again");
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "charging flag still set after the buses went quiet");
+    CHECK(state() == "off" && poll() == VWEGOLF_OFF, "... but no bus activity -> off");
+
+    // FCAN frames count while KCAN is awake too (not decoded then), so KCAN falling asleep during an AC
+    // charge leaves no gap.
+    sec(&chg_off, &chg_off, 3);
+    CHECK(state() == "awake" && reason() == "KCAN active", "both buses active -> awake (KCAN)");
+    sec(nullptr, &chg_off, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(state() == "awake" && reason() == "FCAN active (KCAN asleep)", "KCAN asleep, FCAN active -> still awake");
+
+    // Ignition on while charging: CHARGING wins. Charging ends with the ignition still on: awake at once
+    // (never straight from one polling state to the other), on after the entry delay.
+    { CAN_frame_t f = kl15_on; v->IncomingFrameCan3(&f); }
+    sec(&chg_on, nullptr, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(state() == "charging" && reason() == "charging, KCAN", "ignition on + charging -> charging");
+    sec(&chg_off, nullptr);
+    CHECK(state() == "awake" && reason() == "ignition on, pending", "charging ends, ignition on -> awake at once");
+    sec(&chg_off, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "on" && poll() == VWEGOLF_ON, "... then on after the entry delay");
 
     delete v;
 }
@@ -626,6 +718,132 @@ void test_window_heat_0x594() {
 }
 
 // ---------------------------------------------------------------------------
+// 0x594 charge port: plug status d[6] bits 4-5 (0 init, 1 no plug, 2 plugged not locked, 3 plugged
+// and locked); the HV mode d[5] bits 2-3 (0 idle, 1 AC, 2 DC, 3 parking climate) sets only the type
+// ---------------------------------------------------------------------------
+void test_charge_port_0x594() {
+    printf("\ntest_charge_port_0x594\n");
+    auto* v = make_vehicle();
+    auto feed = [&](std::initializer_list<uint8_t> d) {
+        auto f = make_frame(0x594, d);
+        v->IncomingFrameCan3(&f);
+    };
+    auto cp = [] { return StandardMetrics.ms_v_door_chargeport->AsBool(); };
+    StandardMetrics.ms_v_door_chargeport->SetValue(true);
+    StandardMetrics.ms_v_charge_type->SetValue("");
+
+    // Frames from the car.
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x11});  // idle, no cable
+    CHECK(!cp(), "idle, no plug detected -> charge port off");
+    const int writes = g_metrics.write_count("ms_v_door_chargeport");
+    feed({0x00, 0x00, 0x20, 0x03, 0x19, 0xEC, 0x14, 0x11});  // remote climate (mode 3), no cable
+    CHECK(!cp(), "parking climate without a cable -> charge port stays off");
+    CHECK(g_metrics.write_count("ms_v_door_chargeport") == writes + 1,
+          "one charge port write per frame (no on / off flicker from the mode)");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "", "parking climate sets no charge type");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x20, 0x11});  // plug-in: plugged, lock moving
+    CHECK(cp(), "plug detected, not locked -> charge port on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x10, 0x30, 0x11});  // plugged and locked, not charging yet
+    CHECK(cp(), "plug detected and locked -> charge port on");
+    feed({0x00, 0x50, 0x23, 0x43, 0x01, 0x34, 0x30, 0x11});  // AC charging (mode 1)
+    CHECK(cp(), "AC charging -> charge port on");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "type2", "AC charging mode -> type2");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x30, 0x11});  // charge finished, cable still in
+    CHECK(cp(), "idle mode with the cable still locked in -> charge port stays on");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "type2", "idle mode keeps the last type");
+    feed({0x00, 0xE0, 0x1F, 0x83, 0x7F, 0x00, 0x00, 0x1E});  // first frame after a wake (plug init)
+    CHECK(cp(), "plug status init (wake placeholder) keeps the last state");
+    // Parking climate with the cable in: mode 3 with the plugged status (no capture of this one).
+    feed({0x00, 0x00, 0x20, 0x03, 0x19, 0xEC, 0x34, 0x11});
+    CHECK(cp(), "parking climate with the cable in -> charge port stays on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x10, 0x20, 0x11});  // unlocked before unplugging
+    CHECK(cp(), "unlocked, cable still in -> charge port on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x11});  // unplugged
+    CHECK(!cp(), "no plug detected -> charge port off");
+    feed({0x00, 0xE0, 0x1F, 0x83, 0x7F, 0x00, 0x00, 0x1E});
+    CHECK(!cp(), "plug status init keeps off too");
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
+// Park time (0x6B7) and its ~36.4 h clamp
+// ---------------------------------------------------------------------------
+
+// 17-bit park time P at bit offset 20: d[2] high nibble = P[3:0], d[3] = P[11:4], d[4] low 5 = P[16:12].
+static CAN_frame_t make_parktime_frame(uint32_t p) {
+    return make_frame(0x6B7, {0x00, 0x00, (uint8_t)((p & 0xf) << 4), (uint8_t)(p >> 4),
+                              (uint8_t)((p >> 12) & 0x1f), 0x00, 0x00, 0x00});
+}
+
+void test_parktime_0x6B7() {
+    printf("\ntest_parktime_0x6B7\n");
+
+    // Below the clamp the car's value is taken as-is.
+    {
+        auto* v = make_vehicle();
+        auto f = make_parktime_frame(3600);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 3600, "parktime 3600 s decoded");
+        delete v;
+    }
+
+    // Parked past the clamp: OVMS's native counter is at 108 h. A departure-timer wake re-sends the
+    // pinned value (on-car: 0x1FFFC) -- it must not knock the metric back to ~36.4 h.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(390216);  // 108.39 h
+        auto f = make_parktime_frame(0x1FFFC);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 390216,
+              "pinned 0x1FFFC does not lower the native counter");
+        f = make_parktime_frame(0x1FFFF);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 390216,
+              "saturated 0x1FFFF does not lower the native counter");
+        delete v;
+    }
+
+    // OVMS rebooted mid-park (metric restarted low): the pinned value is still taken.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(120);
+        auto f = make_parktime_frame(0x1FFFC);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 0x1FFFC,
+              "pinned value raises a low metric (OVMS reboot mid-park)");
+        delete v;
+    }
+
+    // A real reset of the car's counter (restarts near 0) still lowers the metric.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(390216);
+        auto f = make_parktime_frame(81);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 81, "car counter reset is taken");
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FCAN hardware filter: set at start and again after every can2 restart ("power.can2.on")
+// ---------------------------------------------------------------------------
+void test_fcan_filter_reapplied() {
+    printf("\ntest_fcan_filter_reapplied\n");
+    MyEvents = OvmsEvents{};
+    auto* v = make_vehicle();
+    CHECK(v->test_fcan_filter_sets() == 1, "filter set once when the vehicle starts");
+    MyEvents.SignalEvent("power.can2.on");
+    MyEvents.SignalEvent("power.can2.on");
+    CHECK(v->test_fcan_filter_sets() == 3, "each power.can2.on (can2 restarted) sets it again");
+    MyEvents.SignalEvent("power.can2.off");
+    MyEvents.SignalEvent("power.can3.on");
+    CHECK(v->test_fcan_filter_sets() == 3, "can2 off or another bus on: not set");
+    delete v;
+    CHECK(MyEvents.SignalEvent("power.can2.on") == 0, "vehicle stopped: no longer subscribed");
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -633,6 +851,14 @@ extern void test_crtd_replay();
 extern void test_bat_ctrl_all();
 extern void test_bap_all();
 extern void test_wake_all();
+extern void test_obd_all();
+extern void test_variant_all();
+extern void test_health_all();
+extern void test_read_all();
+extern void test_charge_all();
+extern void test_cells_all();
+extern void test_history_all();
+extern void test_ident_all();
 
 int main() {
     printf("=== vehicle_vwegolf CAN decode tests ===\n");
@@ -644,6 +870,7 @@ int main() {
     test_speed_0xFD();
     test_gear_0x187_park();
     test_charging12v();
+    test_car_state();
     test_outside_temperature();
     test_vin_0x6B4();
     test_gps_0x486();
@@ -651,10 +878,21 @@ int main() {
     test_charge_current_0x191();
     test_charge_state_no_spurious_stop();
     test_window_heat_0x594();
+    test_charge_port_0x594();
+    test_parktime_0x6B7();
+    test_fcan_filter_reapplied();
     test_crtd_replay();
     test_bat_ctrl_all();
     test_bap_all();
     test_wake_all();
+    test_obd_all();
+    test_variant_all();
+    test_health_all();
+    test_read_all();
+    test_charge_all();
+    test_cells_all();
+    test_history_all();
+    test_ident_all();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

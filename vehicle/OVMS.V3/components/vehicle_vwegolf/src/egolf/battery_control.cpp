@@ -40,10 +40,11 @@ bool readProfile(bap::Reader& r, Profile& out) {
   out.minChargeLevel = r.u8();
   out.minRange = r.u16le();
   out.targetChargeLevel = r.u8();
-  out.targetChargeDuration = r.u8();
+  out.targetChargeDuration = r.u16le();
   out.targetChargeRange = r.u16le();
-  out.unitRange = r.u8();
-  out.rangeCalculationSetup = r.u8();
+  const uint8_t range = r.u8();
+  out.unitRange = (uint8_t)(range >> 4);
+  out.rangeCalculationSetup = (uint8_t)(range & 0x0F);
   out.temperatureRaw = r.u8();
   out.temperatureUnit = r.u8();
   out.leadTime = r.u8();
@@ -65,10 +66,9 @@ size_t encodeProfile(uint8_t* out, size_t cap, const Profile& p) {
   w.u8(p.minChargeLevel);
   w.u16le(p.minRange);
   w.u8(p.targetChargeLevel);
-  w.u8(p.targetChargeDuration);
+  w.u16le(p.targetChargeDuration);
   w.u16le(p.targetChargeRange);
-  w.u8(p.unitRange);
-  w.u8(p.rangeCalculationSetup);
+  w.u8((uint8_t)((p.unitRange << 4) | (p.rangeCalculationSetup & 0x0F)));
   w.u8(p.temperatureRaw);
   w.u8(p.temperatureUnit);
   w.u8(p.leadTime);
@@ -99,7 +99,10 @@ size_t decodeProfileArray(const uint8_t* body, uint16_t bodyLen,
   const uint16_t startIndex   = largeIdx ? r.u16le() : r.u8();
   const uint16_t elementCount = largeIdx ? r.u16le() : r.u8();
   res.declared = elementCount;
+  res.recordAddr = recordAddr;
   if (!r.ok()) { res.malformed = true; if (result) *result = res; return 0; }
+  // RA0 and RA6 only: another record type read with the RA0 layout would give wrong values.
+  if (recordAddr != 0 && recordAddr != 6) { res.malformed = true; if (result) *result = res; return 0; }
 
   size_t count = 0;
   uint16_t i = 0;
@@ -108,14 +111,18 @@ size_t decodeProfileArray(const uint8_t* body, uint16_t bodyLen,
     uint16_t position = (uint16_t)(startIndex + i);
     if (posTransmit) position = largeIdx ? r.u16le() : r.u8();
 
-    if (recordAddr == 6) {         // compact 4-byte record: not modeled -- skip
-      r.skip(4);                   // counted toward `declared`, not written to out[]
-      continue;
-    }
-
     Profile& p = out[count];
     p = Profile();
-    if (!readProfile(r, p)) { res.malformed = true; break; }
+    if (recordAddr == 6) {         // compact 4-byte record (no temperature, no name)
+      p.operation = r.u8();
+      p.operation2 = r.u8();
+      p.maxCurrent = r.u8();
+      p.targetChargeLevel = r.u8();
+      if (!r.ok()) { res.malformed = true; break; }
+    } else if (!readProfile(r, p)) {
+      res.malformed = true;
+      break;
+    }
     p.position = position;
     count++;
   }
@@ -253,7 +260,8 @@ const ValueName kChargeStates[] = {
 };
 // ChargeState byte 8 high nibble, DSI numbering.
 const ValueName kChargeStartReasons[] = {
-  {0, "init"},  // [WIRE: every reading with no charge running]
+  {0, "none"},  // [WIRE: no charge started; also briefly while a charge ran, as one start reason
+                 //  replaced another]
   {1, "timer 1"},  // [WIRE: charge for departure timer 1]
   {2, "timer 2"},  // [WIRE: charges for departure timer 2]
   {3, "timer 3"},  // [WIRE: 0x31 while departure timer 3 was set in the car]
@@ -316,6 +324,14 @@ size_t plugSupplyName(uint8_t v, char* out, size_t cap) {
 }
 size_t plugStateName(uint8_t v, char* out, size_t cap) {
   return nameOf(kPlugStates, VWE_N(kPlugStates), v, out, cap);
+}
+size_t bapErrorName(uint8_t v, char* out, size_t cap) {
+  static const ValueName kBapErrors[] = {
+    {ERR_START_REFUSED, "start refused, charge plug not locked"},  // [WIRE]
+  };
+  for (const auto& e : kBapErrors)
+    if (e.value == v) return appendf(out, cap, 0, "%s%s", e.name, "");
+  return appendf(out, cap, 0, "%s%s", "unknown error", "");
 }
 
 #undef VWE_N
