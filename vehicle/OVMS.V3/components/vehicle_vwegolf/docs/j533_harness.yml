@@ -1,0 +1,91 @@
+# WireViz source for the J533 to OVMS harness adapter. Specification: harness-spec.md
+# Build: wireviz j533_harness.yml
+#
+# DRAFT: lengths are placeholders, colours are free to change.
+
+metadata:
+  title: VW e-Golf J533 to OVMS harness adapter (DRAFT)
+
+connectors:
+  X1:
+    type: Housing 20-pin, black, VW 8E0972420 kit
+    subtype: male
+    pincount: 20
+    pinlabels: &signals
+      - +12V
+      - N/C
+      - LIN (Batt Monitor)
+      - N/C
+      - Comfort CAN-
+      - Powertrain CAN-
+      - Extended CAN-
+      - Suspension CAN-
+      - OBD CAN-
+      - Infotainment CAN-
+      - Ground
+      - Ground
+      - LIN
+      - LIN
+      - Comfort CAN+
+      - Powertrain CAN+
+      - Extended CAN+
+      - Suspension CAN+
+      - OBD CAN+
+      - Infotainment CAN+
+    notes: |-
+      Mates with the red connector of the car harness.
+      Two wires in one terminal: pins 1, 5, 6, 9, 11, 15, 16, 19
+    additional_components:
+      - type: Terminal, male, for X1 (part number TBD)
+        qty: 18
+
+  X2:
+    type: Housing 20-pin, red, VW 8E0972420 kit
+    subtype: female
+    pincount: 20
+    pinlabels: *signals
+    notes: Plugs into the J533 gateway.
+    additional_components:
+      - type: Terminal, female, for X2 (part number TBD)
+        qty: 18
+
+  X3:
+    type: DB9 (DE-9), solder or crimp
+    subtype: female
+    pincount: 9
+    pinlabels: [N/C, OBD CAN-, Ground, Powertrain CAN-, Powertrain CAN+, Comfort CAN-, OBD CAN+, Comfort CAN+, +12V]
+    notes: Plugs into the OVMS module.
+    additional_components:
+      - type: DB9 backshell with strain relief and screws (part number TBD)
+        qty: 1
+
+cables:
+  W1:
+    category: bundle
+    type: Automotive stranded wire
+    gauge: 0.35 mm2
+    length: 0.2
+    colors: [RD, BK, BU, VT, GN, YE, WH, OG, PK, GY, BG, BN, TQ, WHBU, LB, BK, OL, IV]
+    notes: |-
+      Extension, straight through.
+      Twisted pairs: 5/15, 6/16, 7/17, 8/18, 9/19, 10/20
+
+  W2:
+    category: bundle
+    type: Automotive stranded wire
+    gauge: 0.35 mm2
+    length: 0.2
+    colors: [RD, BK, BU, VT, GN, YE, WH, OG]
+    notes: |-
+      OVMS branch.
+      Twisted pairs (X1 pins): 5/15, 6/16, 9/19
+
+connections:
+  -
+    - X1: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14]
+    - W1: [1-18]
+    - X2: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14]
+  -
+    - X1: [1, 11, 5, 15, 6, 16, 9, 19]
+    - W2: [1-8]
+    - X3: [9, 3, 6, 8, 4, 5, 2, 7]
