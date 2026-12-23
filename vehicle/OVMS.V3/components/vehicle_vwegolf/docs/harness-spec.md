@@ -14,6 +14,8 @@
 | Document status | Draft |
 | Legal owner | Andreas Jansson (GitHub: slothish) |
 | Created by | Andreas Jansson |
+| Adapter design and pinout | Mikus Ančevs (GitHub: mikus-ancevs), first published in `index.rst`, 2026-02-08 |
+| Signal names of all pins, wire size | Nick (GitHub: nickb24), schematic of 2026-10-15 |
 | Approved by | TBD |
 | Language | en |
 | License | MIT, see the `LICENSE` file of this repository |
@@ -122,7 +124,7 @@ OVMS receives data on can1, can2 and can3.
 1. Manufacturer part numbers for the housings and terminals.
 2. Pin 1 drawing for X1 and X2.
 3. Lengths. Measure in a car: the space behind the gateway, and the distance to the location of the OVMS module.
-4. Pins 2 and 4: not used in the wiring diagram of a 2020 car. Make sure that this is correct for 2014-2019, or
-   connect all 20 pins.
+4. Pins 2 and 4: not used in the wiring diagram of a 2020 car, but the original adapter design connects all pins.
+   Make sure that they are not used in 2014-2019 cars, or connect all 20 pins.
 5. +12V: find the rating of the car fuse for pin 1, and decide if the branch to X3 needs its own fuse.
 6. All values marked TBD above.
