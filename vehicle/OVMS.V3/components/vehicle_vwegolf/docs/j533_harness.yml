@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Andreas Jansson
+# SPDX-License-Identifier: MIT
+#
+# Document OVMS-VWEG-J533-001, revision 0.1
 # WireViz source for the J533 to OVMS harness adapter. Specification: harness-spec.md
 # Build: wireviz j533_harness.yml
 #

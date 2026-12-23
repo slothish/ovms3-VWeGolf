@@ -1,4 +1,25 @@
+<!-- SPDX-FileCopyrightText: 2026 Andreas Jansson -->
+<!-- SPDX-License-Identifier: MIT -->
+
 # J533 to OVMS harness adapter: specification
+
+| Field | Value |
+|-------|-------|
+| Title | J533 to OVMS harness adapter |
+| Supplementary title | VW e-Golf, 2014-2020 |
+| Document type | Product specification |
+| Identification number | OVMS-VWEG-J533-001 |
+| Revision | 0.1 |
+| Date of issue | 2026-12-23 |
+| Document status | Draft |
+| Legal owner | Andreas Jansson (GitHub: slothish) |
+| Created by | Andreas Jansson |
+| Approved by | TBD |
+| Language | en |
+| License | MIT, see the `LICENSE` file of this repository |
+| Copyright | © 2026 Andreas Jansson |
+
+The header uses the data fields of ISO 7200.
 
 **Status: DRAFT, not ready for manufacture.** Values marked *placeholder* or *TBD* are not confirmed.
 See [Open items](#open-items).
