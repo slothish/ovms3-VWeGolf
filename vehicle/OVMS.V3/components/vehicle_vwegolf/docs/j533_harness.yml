@@ -17,9 +17,9 @@ connectors:
     pincount: 20
     pinlabels: &signals
       - +12V
-      - N/C
+      - Reserved
       - LIN (Batt Monitor)
-      - N/C
+      - Reserved
       - Comfort CAN-
       - Powertrain CAN-
       - Extended CAN-
@@ -41,7 +41,7 @@ connectors:
       Two wires in one terminal: pins 1, 5, 6, 9, 11, 15, 16, 19
     additional_components:
       - type: Terminal, male, for X1 (part number TBD)
-        qty: 18
+        qty: 20
 
   X2:
     type: Housing 20-pin, red, VW 8E0972420 kit
@@ -51,7 +51,7 @@ connectors:
     notes: Plugs into the J533 gateway.
     additional_components:
       - type: Terminal, female, for X2 (part number TBD)
-        qty: 18
+        qty: 20
 
   X3:
     type: DB9 (DE-9), solder or crimp
@@ -69,7 +69,7 @@ cables:
     type: Automotive stranded wire
     gauge: 0.35 mm2
     length: 0.2
-    colors: [RD, BK, BU, VT, GN, YE, WH, OG, PK, GY, BG, BN, TQ, WHBU, LB, BK, OL, IV]
+    colors: [RD, BK, BU, VT, GN, YE, WH, OG, PK, GY, BG, BN, TQ, WHBU, LB, BK, OL, IV, RDWH, BKWH]
     notes: |-
       Extension, straight through.
       Twisted pairs: 5/15, 6/16, 7/17, 8/18, 9/19, 10/20
@@ -86,9 +86,9 @@ cables:
 
 connections:
   -
-    - X1: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14]
-    - W1: [1-18]
-    - X2: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14]
+    - X1: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14, 2, 4]
+    - W1: [1-20]
+    - X2: [1, 11, 5, 15, 6, 16, 9, 19, 3, 7, 17, 8, 18, 10, 20, 12, 13, 14, 2, 4]
   -
     - X1: [1, 11, 5, 15, 6, 16, 9, 19]
     - W2: [1-8]

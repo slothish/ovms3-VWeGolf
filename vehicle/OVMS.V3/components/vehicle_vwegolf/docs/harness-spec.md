@@ -46,14 +46,14 @@ from the wire side, is necessary before manufacture (TBD).
 
 ## Wire list
 
-Extension (X1 to X2): 18 wires, straight through. Branch (X1 to X3): 8 wires.
+Extension (X1 to X2): 20 wires, straight through. Branch (X1 to X3): 8 wires.
 
 | X1 | X2 | X3 | Signal | Twisted with (X1 pin) |
 |----|----|----|--------|-----------------------|
 | 1  | 1  | 9  | +12V | - |
-| 2  | -  | -  | not used | - |
+| 2  | 2  | -  | reserved | - |
 | 3  | 3  | -  | LIN (battery monitor) | - |
-| 4  | -  | -  | not used | - |
+| 4  | 4  | -  | reserved | - |
 | 5  | 5  | 6  | Comfort CAN- | 15 |
 | 6  | 6  | 4  | Powertrain CAN- | 16 |
 | 7  | 7  | -  | Extended CAN- | 17 |
@@ -71,7 +71,8 @@ Extension (X1 to X2): 18 wires, straight through. Branch (X1 to X3): 8 wires.
 | 19 | 19 | 7  | OBD CAN+ | 9 |
 | 20 | 20 | -  | Infotainment CAN+ | 10 |
 
-X3 pin 1 is not connected.
+X3 pin 1 is not connected. Pins 2 and 4 have no known function in the e-Golf. They are connected so that the adapter
+passes on every contact of the car harness.
 
 ## Wire and assembly
 
@@ -100,11 +101,11 @@ Quantities for one adapter.
 |-----|------|-------------|
 | 1 | Housing 20-pin, black, male contacts (X1) | VW 8E0972420 (kit), manufacturer number TBD |
 | 1 | Housing 20-pin, red, female contacts (X2) | VW 8E0972420 (kit), manufacturer number TBD |
-| 18 | Terminal for X1, male | TBD |
-| 18 | Terminal for X2, female | TBD |
+| 20 | Terminal for X1, male | TBD |
+| 20 | Terminal for X2, female | TBD |
 | 1 | DB9 female (X3) | Nedis DB9 female (Kjell p18056), or equivalent |
 | 1 | DB9 backshell with strain relief and screws | TBD |
-| 5.2 m | Wire 0.35 mm² (26 x 200 mm, without allowance for twist and cut-off) | TBD |
+| 5.6 m | Wire 0.35 mm² (28 x 200 mm, without allowance for twist and cut-off) | TBD |
 
 ## Test
 
@@ -113,7 +114,7 @@ Test each adapter before delivery:
 1. Continuity: each connection in the wire list, end to end. Maximum resistance TBD.
 2. Isolation: no connection between any two different rows of the wire list. This includes pin 11 to pin 12, which are
    separate wires in the adapter.
-3. Pins 2 and 4 of X1 and X2, and pin 1 of X3: no connection.
+3. Pin 1 of X3: no connection.
 4. Pull test of the terminals. Force TBD, from the terminal data sheet.
 
 Test each design sample in a car as well: all control units answer, a diagnostic scan shows no new fault codes, and
@@ -124,7 +125,7 @@ OVMS receives data on can1, can2 and can3.
 1. Manufacturer part numbers for the housings and terminals.
 2. Pin 1 drawing for X1 and X2.
 3. Lengths. Measure in a car: the space behind the gateway, and the distance to the location of the OVMS module.
-4. Pins 2 and 4: not used in the wiring diagram of a 2020 car, but the original adapter design connects all pins.
-   Make sure that they are not used in 2014-2019 cars, or connect all 20 pins.
+4. Pins 2 and 4: the schematic shows them as not used and not connected. Update the schematic to agree with this
+   specification.
 5. +12V: find the rating of the car fuse for pin 1, and decide if the branch to X3 needs its own fuse.
 6. All values marked TBD above.
