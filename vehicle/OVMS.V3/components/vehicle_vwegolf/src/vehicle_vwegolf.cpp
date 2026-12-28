@@ -75,15 +75,18 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
-    // so a single KCAN tap sees everything while KCAN is awake (confirmed in drive captures: gear and
-    // VIN both appear on KCAN). CAN1 (OBD) is diagnostic-only and inaccessible while asleep.
-    RegisterCanBus(3, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);  // KCAN — comfort / clima (everything we read)
+    // so a single KCAN tap sees everything while KCAN is awake, except 0x191 on some cars
+    // (it exists only on FCAN there, see the FCAN comment below). Confirmed in drive captures:
+    // gear and VIN both appear on KCAN. CAN1 (OBD) is diagnostic-only, inaccessible while asleep.
+    RegisterCanBus(3, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);  // KCAN — comfort / clima
 
     // FCAN (CAN2), listen-only, as a fallback for charging: the car keeps AC charging with KCAN asleep,
     // and FCAN then still carries the BCU status (0x17332510) and the charge / battery frames, with the
     // same payloads as on KCAN (seen on the car). Listen mode never transmits, so it can't wake
     // or disturb the bus. FCAN runs ~900 frames/s; the MCP2515 hardware filter passes only that set
-    // (~70/s), see SetFcanFilter(). Frames are used only while KCAN is idle (IncomingFrameCan2).
+    // (~70/s), see SetFcanFilter(). Frames are used only while KCAN is idle, plus 0x191 while KCAN
+    // is awake without a fresh KCAN 0x191; on some cars 0x191 exists only on FCAN, so there the
+    // FCAN copy is the only one (IncomingFrameCan2).
     RegisterCanBus(2, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
     SetFcanFilter();
     // A can2 restart resets the MCP2515 and turns its filter off (mcp2515::Start()): a shell
@@ -105,8 +108,6 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         m_batctrl.Abort();  // also release any in-flight climate NM-wake bridge
         ESP_LOGI(TAG, "OCU keepalive stopped");
     });
-    cmd_vweg->RegisterCommand("fold_mirrors", "Fold mirrors in",
-                              [this](...) { CommandMirrorFoldIn(); });
 
     // Remote window heating, separate from cabin climate (`climatecontrol on|off`), the way the OCU
     // runs it: it arms profile 0 for the window heaters and fires the same immediate trigger.
@@ -124,7 +125,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
                             "[both|front|rear]", 0, 1);
 
     // Charge-profile / departure-timer management. `xvg charge profile list` dumps the car's charge
-    // profiles ("charge locations"); `xvg charge timer ...` lists and sets the 4 departure timers.
+    // profiles ("charge locations"); `xvg charge timer ...` lists and sets the 3 departure timers.
     OvmsCommand* cmd_charge  = cmd_vweg->RegisterCommand("charge", "Charge profile / timer management");
     OvmsCommand* cmd_profile = cmd_charge->RegisterCommand("profile", "Charge profiles (charge locations)");
     cmd_profile->RegisterCommand(
@@ -143,7 +144,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         },
         "<profile 0-3> <field value>...  (0: current/minsoc/temp; 1-3: flags/current/soc)", 3, 7);
 
-    // Departure timers (recurring). list = read-only; set/enable/disable/clear write to the car
+    // Departure timers (recurring). list = read-only; set/enable/disable write to the car
     // (on 0x17332501, like climate/charge). A timer binds to a charge profile by index -> its target SoC.
     OvmsCommand* cmd_timer = cmd_charge->RegisterCommand("timer", "Departure timers");
     cmd_timer->RegisterCommand(
@@ -156,7 +157,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
             CommandSetTimer(writer, argc, argv);
         },
-        "<slot 1-3> <HH:MM> <days> <profile 0-3>", 4, 5);
+        "<slot 1-3> <HH:MM> <days> <profile 1-3>", 4, 5);
     cmd_timer->RegisterCommand(
         "enable", "Enable a departure timer",
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
@@ -167,12 +168,6 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         "disable", "Disable a departure timer",
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
             CommandTimerEnable(writer, argc, argv, false);
-        },
-        "<slot 1-3>", 1, 1);
-    cmd_timer->RegisterCommand(
-        "clear", "Clear (blank + disable) a departure timer",
-        [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
-            CommandClearTimer(writer, argc, argv);
         },
         "<slot 1-3>", 1, 1);
 
@@ -238,9 +233,15 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
     m_fcan_idle_ticks = 0;  // FCAN activity counts for the car state even while KCAN is awake
     m_obd_fcan_ms = VWeGolfNowMs();  // OBD send gate
 
-    // FCAN charging fallback. While KCAN is awake it carries all of these frames itself, so FCAN is
-    // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands.
-    if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) return;
+    // FCAN charging fallback. While KCAN is awake it carries these frames itself, so FCAN is
+    // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands. Exception:
+    // on some cars 0x191 exists only on FCAN; while KCAN has not delivered a 0x191 within the bus
+    // timeout, the FCAN one drives the battery metrics (and, while 0x594 says charging, v.c.* too).
+    if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
+        if (p_frame->MsgID == 0x191 && m_kcan_191_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS)
+            DecodeFrame(p_frame);
+        return;
+    }
     switch (p_frame->MsgID) {
         case 0x131:  // SOC
         case 0x191:  // BMS current / voltage / power (and charge current / power while charging)
@@ -259,6 +260,8 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
+    // Reset the FCAN 0x191 fallback gate (IncomingFrameCan2)
+    if (p_frame->MsgID == 0x191) m_kcan_191_idle_ticks = 0;
     m_obd_kcan_ms = VWeGolfNowMs();  // OBD send gate
     if (p_frame->MsgID == bap::egolf::kCanIdStatus) m_kcan_bcu_rx++;  // `wakeup` waits for the BCU
 
@@ -387,20 +390,6 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             }
             // ESP_LOGV(TAG, "0x0191 I=%.1fA V=%.2fV", StandardMetrics.ms_v_bat_current->AsFloat(),
                      // StandardMetrics.ms_v_bat_voltage->AsFloat());
-            break;
-        }
-        case 0x2AF:  // Trip energy counters. 15-bit, factor 10 Ws → kWh.
-        {
-            // Regen energy: d[4] + d[5] bits [6:0]. Max raw 32767 * 10 = 327670 Ws.
-            tmp_f32 = (float)(d[4] | ((uint16_t)(d[5] & 0x7f) << 8)) * 10.0F / 3600000.0F;
-            StandardMetrics.ms_v_bat_energy_recd->SetValue(tmp_f32);
-
-            // Consumed energy: d[6] + d[7] bits [6:0].
-            tmp_f32 = (float)(d[6] | ((uint16_t)(d[7] & 0x7f) << 8)) * 10.0F / 3600000.0F;
-            StandardMetrics.ms_v_bat_energy_used->SetValue(tmp_f32);
-            // ESP_LOGV(TAG, "0x02AF recd=%.4f used=%.4f kWh",
-                     // StandardMetrics.ms_v_bat_energy_recd->AsFloat(),
-                     // StandardMetrics.ms_v_bat_energy_used->AsFloat());
             break;
         }
         // case 0x3D6: //Ladezustand
@@ -1122,6 +1111,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // Count consecutive seconds of KCAN silence. IncomingFrameCan3 resets this to 0
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
+    if (m_kcan_191_idle_ticks < 254) m_kcan_191_idle_ticks++;
     if (m_fcan_idle_ticks < 254) m_fcan_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
 
@@ -1267,29 +1257,6 @@ void OvmsVehicleVWeGolf::UpdateCarState() {
 // Vehicle commands
 // ---------------------------------------------------------------------------
 
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandLock(const char* pin) {
-    if (!PinCheck(pin)) {
-        ESP_LOGW(TAG, "CommandLock: PIN check failed");
-        return Fail;
-    }
-    m_lock_requested = true;
-    return Success;
-}
-
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandUnlock(const char* pin) {
-    if (!PinCheck(pin)) {
-        ESP_LOGW(TAG, "CommandUnlock: PIN check failed");
-        return Fail;
-    }
-    m_unlock_requested = true;
-    return Success;
-}
-
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandMirrorFoldIn() {
-    m_mirror_fold_in_requested = true;
-    return Success;
-}
-
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandHorn() {
     m_horn_requested = true;
     return Success;
@@ -1396,7 +1363,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {
 
 void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
     // The OCU's 0x5A7 (Licht_Anf_01), sent once a second from Ticker1 during a `wakeup` session, like
-    // the OCU's own 1 s cycle. All zero unless a mirror / lock / horn request is pending.
+    // the OCU's own 1 s cycle. All zero unless a horn / hazard lights / panic request is pending.
     // Hard gate: the car's OCU sends 0x5A7 too. Two senders with different data on one id cause bus
     // errors, so stand down until the OEM OCU has been silent for >= VWEGOLF_BUS_TIMEOUT_SECS.
     if (m_oem_ocu_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
@@ -1407,38 +1374,12 @@ void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
 
     uint8_t data[8] = {0};
 
-    // Mirror fold
-    if (m_mirror_fold_in_requested) {
-        tmp_u8 = 1;
-        data[5] = (((uint8_t)tmp_u8) << 7) & 0x80;
-        m_mirror_fold_in_requested = false;
-        ESP_LOGI(TAG, "Mirror fold in");
-    }
-
     // Horn
     if (m_horn_requested) {
         tmp_u8 = 1;
         data[6] = (((uint8_t)tmp_u8) >> 0) & 0x1;
         m_horn_requested = false;
         ESP_LOGI(TAG, "Horn");
-    }
-
-    // Door Lock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_lock_requested >= 1) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 1) & 0x2;
-        m_lock_requested = false;
-        ESP_LOGI(TAG, "DoorLock");
-    }
-
-    // Door Unlock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_unlock_requested) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 2) & 0x4;
-        m_unlock_requested = false;
-        ESP_LOGI(TAG, "DoorUnlock");
     }
 
     // Hazard lights
@@ -1509,14 +1450,19 @@ bool OvmsVehicleVWeGolf::PollBatCtrlResult(OvmsWriter* writer) {
         vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
     if (st == VWeGolfBatteryControl::LIST_READY) return true;
-    char rejected[96];
-    if (st == VWeGolfBatteryControl::LIST_FAILED && m_batctrl.RejectionText(rejected, sizeof(rejected))) {
-        writer->printf("The command was %s.\n", rejected);
-        return false;
+    // Still pending: the tick that ends the command did not run while we waited (a command run over MQTT can
+    // block it, see VWeGolfBatteryControl::Begin). It ends the command later; say what is known now.
+    const bool timed_out = st != VWeGolfBatteryControl::LIST_FAILED;
+    char rejected[96], timer[192];
+    const bool has_rejected = !timed_out && m_batctrl.RejectionText(rejected, sizeof(rejected));
+    const bool has_timer    = m_batctrl.TimerSetFailureText(timer, sizeof(timer));
+    if (timed_out) writer->puts("Timed out waiting for the vehicle.");
+    if (has_rejected) writer->printf("The command was %s.\n", rejected);
+    if (has_timer) {
+        writer->puts(timer);
+        writer->puts("See 'xvg charge timer list'.");
     }
-    writer->puts(st == VWeGolfBatteryControl::LIST_FAILED
-                     ? "The vehicle did not respond (no data / not confirmed)."
-                     : "Timed out waiting for the vehicle.");
+    if (!timed_out && !has_rejected && !has_timer) writer->puts("The vehicle did not respond (no data / not confirmed).");
     return false;
 }
 
@@ -1583,26 +1529,27 @@ static bool vwe_ciequal(const char* a, const char* b) {
     }
 }
 
-// Weekday token ("mon".."sun", any case, >=3 letters) -> its egolf::Weekday bit, or 0.
+// Weekday token up to the next comma or the end: an English day name or its start, any case, >=3
+// letters ("mon", "Tues", "sunday") -> its egolf::Weekday bit, or 0.
 static uint8_t vwe_day_bit(const char* t) {
     static const struct { const char* n; uint8_t b; } days[] = {
-        {"mon", bap::egolf::WD_MON}, {"tue", bap::egolf::WD_TUE}, {"wed", bap::egolf::WD_WED},
-        {"thu", bap::egolf::WD_THU}, {"fri", bap::egolf::WD_FRI}, {"sat", bap::egolf::WD_SAT},
-        {"sun", bap::egolf::WD_SUN},
+        {"monday", bap::egolf::WD_MON},   {"tuesday", bap::egolf::WD_TUE}, {"wednesday", bap::egolf::WD_WED},
+        {"thursday", bap::egolf::WD_THU}, {"friday", bap::egolf::WD_FRI},  {"saturday", bap::egolf::WD_SAT},
+        {"sunday", bap::egolf::WD_SUN},
     };
     for (auto& d : days) {
-        bool m = true;
-        for (int i = 0; i < 3; i++) {
+        int i = 0;
+        for (; t[i] && t[i] != ','; i++) {
             char c = t[i]; if (c >= 'A' && c <= 'Z') c += 32;
-            if (c != d.n[i]) { m = false; break; }
+            if (c != d.n[i]) { i = 0; break; }  // also at the end of the name (its '\0')
         }
-        if (m) return d.b;
+        if (i >= 3) return d.b;
     }
     return 0;
 }
 
 // Parse a recurring-days spec into a weekday mask (bit0 one-shot stays clear). Accepts keywords
-// (daily / mon-fri / weekends) or a comma list (mon,tue,fri). Returns false if no day was recognized.
+// (daily / mon-fri / weekends) or a comma list (mon,tue,fri). Returns false if any part is not a day.
 static bool vwe_parse_weekdays(const char* s, uint8_t& mask) {
     mask = 0;
     static const struct { const char* kw; uint8_t m; } kws[] = {
@@ -1611,17 +1558,14 @@ static bool vwe_parse_weekdays(const char* s, uint8_t& mask) {
         {"weekends", 0xC0}, {"weekend", 0xC0},
     };
     for (auto& k : kws) if (vwe_ciequal(s, k.kw)) { mask = k.m; return true; }
-    char buf[64];
-    size_t j = 0;
-    for (size_t i = 0; s[i] && j + 1 < sizeof(buf); i++) buf[j++] = s[i];
-    buf[j] = '\0';
-    for (char* tok = buf; tok && *tok;) {
-        char* comma = strchr(tok, ',');
-        if (comma) *comma = '\0';
-        mask |= vwe_day_bit(tok);
-        tok = comma ? comma + 1 : nullptr;
+    for (const char* tok = s; tok;) {
+        const uint8_t bit = vwe_day_bit(tok);
+        if (bit == 0) return false;
+        mask |= bit;
+        tok = strchr(tok, ',');
+        if (tok) tok++;
     }
-    return mask != 0;
+    return true;
 }
 
 // Weekday mask -> human string (into out). One-shot shows "once"; recurring shows daily / Mon-Fri /
@@ -1828,12 +1772,12 @@ void OvmsVehicleVWeGolf::CommandListTimers(OvmsWriter* writer) {
 }
 
 void OvmsVehicleVWeGolf::CommandSetTimer(OvmsWriter* writer, int argc, const char* const* argv) {
-    // xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 0-3>  (recurring only)
+    // xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 1-3>  (recurring only)
     if (argc < 4) {
-        writer->puts("Usage: xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 0-3>");
+        writer->puts("Usage: xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 1-3>");
         writer->puts("  days:    daily | mon-fri | weekends | a list e.g. mon,tue,fri");
         writer->puts("  profile: a charge location from 'xvg charge profile list' — it sets the target");
-        writer->puts("           SoC/current/temp. NB profile 0 (Optionen) has no SoC target = 100%.");
+        writer->puts("           SoC/current/temp. Profile 0 (Optionen) can't be used for a timer.");
         return;
     }
     int slot = atoi(argv[0]);
@@ -1846,15 +1790,15 @@ void OvmsVehicleVWeGolf::CommandSetTimer(OvmsWriter* writer, int argc, const cha
         return;
     }
     // Profile (refId) is REQUIRED — a timer has NO SoC target of its own; it inherits target SoC /
-    // current / temperature from the bound charge location. Defaulting to profile 0 would silently
-    // mean charge-to-100%, so make the user choose. Accepts "<n>" or "profile <n>".
+    // current / temperature from the bound charge location, so make the user choose. Not 0: the BCU
+    // stores it as profile 1, without an error. Accepts "<n>" or "profile <n>".
     const char* p = argv[3];
     if (vwe_ciequal(p, "profile")) {
         if (argc < 5) { writer->puts("Missing profile number after 'profile'."); return; }
         p = argv[4];
     }
     int r = atoi(p);
-    if (r < 0 || r > 3) { writer->puts("Profile must be 0-3 (see 'xvg charge profile list')."); return; }
+    if (r < 1 || r > 3) { writer->puts("Profile must be 1-3 (see 'xvg charge profile list')."); return; }
     uint8_t refId = (uint8_t)r;
 
     bap::egolf::Timer t;  // recurring: date bytes stay 0xFF (no fixed date); the car fires by weekday
@@ -1886,17 +1830,4 @@ void OvmsVehicleVWeGolf::CommandTimerEnable(OvmsWriter* writer, int argc, const 
     writer->printf("%s timer %d (waking vehicle)...\n", enable ? "Enabling" : "Disabling", slot);
     if (!PollBatCtrlResult(writer)) return;
     writer->printf("Timer %d %s.\n", slot, enable ? "enabled" : "disabled");
-}
-
-void OvmsVehicleVWeGolf::CommandClearTimer(OvmsWriter* writer, int argc, const char* const* argv) {
-    if (argc < 1) { writer->puts("Usage: xvg charge timer clear <slot 1-3>"); return; }
-    int slot = atoi(argv[0]);
-    if (slot < 1 || slot > VWeGolfBatteryControl::kNumTimers) { writer->puts("Slot must be 1-3."); return; }
-    if (!m_batctrl.ClearTimer((uint8_t)slot)) {
-        writer->puts("Timer clear unavailable — another command is in progress. Try again.");
-        return;
-    }
-    writer->printf("Clearing timer %d (waking vehicle)...\n", slot);
-    if (!PollBatCtrlResult(writer)) return;
-    writer->printf("Timer %d cleared (disabled).\n", slot);
 }

@@ -169,7 +169,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     ~OvmsVehicleVWeGolf();
 
     void IncomingFrameCan3(CAN_frame_t* p_frame) override;
-    // FCAN (can2, listen-only): charging fallback while KCAN sleeps (see the constructor).
+    // FCAN (can2, listen-only): charging fallback while KCAN sleeps, plus the 0x191 fallback
+    // while KCAN is awake but has not sent a 0x191 within the bus timeout (see the constructor).
     void IncomingFrameCan2(CAN_frame_t* p_frame) override;
     // OBD CAN (can1), only while the OBD diagnostics run (vehicle_vwegolf_obd.cpp).
     void IncomingFrameCan1(CAN_frame_t* p_frame) override;
@@ -190,9 +191,6 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     vehicle_command_t CommandHorn();
     vehicle_command_t CommandPanic();
     vehicle_command_t CommandIndicators();
-    vehicle_command_t CommandMirrorFoldIn();
-    vehicle_command_t CommandLock(const char* pin) override;
-    vehicle_command_t CommandUnlock(const char* pin) override;
     vehicle_command_t CommandWakeup() override;
     vehicle_command_t CommandClimateControl(bool enable) override;
     // Charge control — shares the BatteryControl (LSG 0x25) command path with climate.
@@ -209,8 +207,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void Ticker1(uint32_t ticker) override;
 
  private:
-    // Decode one frame into metrics. Called for every KCAN frame, and for the FCAN charging set while
-    // KCAN sleeps — so it must not touch KCAN bus state (idle counter, OCU keepalive).
+    // Decode one frame into metrics. Called for every KCAN frame, for the FCAN charging set while
+    // KCAN sleeps, and for an FCAN 0x191 while KCAN is awake without a recent KCAN 0x191 — so it
+    // must not touch KCAN bus state (idle counters, OCU keepalive).
     void DecodeFrame(CAN_frame_t* p_frame);
     // Program can2's MCP2515 acceptance filter so only the FCAN charging set reaches the CPU.
     void SetFcanFilter();
@@ -230,6 +229,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // The same for FCAN (can2): reset in IncomingFrameCan2 for every frame, also while KCAN is awake.
     // FCAN keeps running while the car AC-charges with KCAN asleep.
     uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
+    // Seconds since KCAN (can3) last delivered a 0x191. Reset in IncomingFrameCan3 on a 0x191,
+    // incremented each second in Ticker1. On cars that carry 0x191 only on FCAN, the FCAN 0x191
+    // drives the battery metrics while KCAN is awake but has not sent one within
+    // VWEGOLF_BUS_TIMEOUT_SECS (IncomingFrameCan2). Initialized to timeout: no KCAN 0x191 seen yet.
+    uint8_t m_kcan_191_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
     // Car-state model, from passive evidence only (bus activity, ignition, charging flag). Evaluated
     // once a second from Ticker1; sets xvg.v.state / xvg.v.state.reason, v.e.aux12v and the poll state.
@@ -250,7 +254,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t m_oem_ocu_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
     // Wake session: NM wake request as the spare node + the 0x5A7 frame (which carries the
-    // mirror / lock / horn request flags), both once a second from Ticker1, for
+    // horn / hazard lights / panic request flags), both once a second from Ticker1, for
     // VWEGOLF_WAKE_HOLD_SECS (longer while `xvg obd read wake` holds it, see m_read_hold). Started only by
     // `wakeup` or `xvg obd read wake`, so OVMS never shows up as a node unasked.
     bool m_wake_session = false;
@@ -268,12 +272,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // (0x17332510) and clima ECU status (0x5EA) frames.
     VWeGolfBatteryControl m_batctrl;
 
-    bool m_mirror_fold_in_requested = false;
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
     bool m_panic_requested = false;
-    bool m_unlock_requested = false;
-    bool m_lock_requested = false;
 
     // VIN assembly state. Frame 0x6B4 carries the 17-char VIN split across three frames
     // identified by data[0]. We collect all three before committing to the metric.
@@ -326,12 +327,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // climatecontrol).
     void CommandWindowHeat(OvmsWriter* writer, bool enable, int argc, const char* const* argv);
 
-    // `xvg charge timer ...` handlers. list = read-only; set/enable/disable/clear write to the car
+    // `xvg charge timer ...` handlers. list = read-only; set/enable/disable write to the car
     // (recurring timers only). Each blocks (bounded) for the BatteryControl controller's result.
     void CommandListTimers(OvmsWriter* writer);
     void CommandSetTimer(OvmsWriter* writer, int argc, const char* const* argv);
     void CommandTimerEnable(OvmsWriter* writer, int argc, const char* const* argv, bool enable);
-    void CommandClearTimer(OvmsWriter* writer, int argc, const char* const* argv);
     // Block (bounded) polling the BatteryControl CLI result; true = LIST_READY, else prints the reason.
     bool PollBatCtrlResult(OvmsWriter* writer);
 
@@ -764,6 +764,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
+    void test_set_timer_cmd(OvmsWriter* w, int argc, const char* const* argv) { CommandSetTimer(w, argc, argv); }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }
     int m_test_fcan_filter_sets = 0;  // SetFcanFilter() calls
 #endif
